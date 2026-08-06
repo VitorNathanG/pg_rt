@@ -151,11 +151,23 @@ DECLARE
   cv   vec3;
   cw   vec3;
   cth  float8;
+  -- The sky, once per frame, for the reason the camera basis is read once per
+  -- frame: shade() runs per hit, and a table read inside it would be a lookup
+  -- against every one of them.  Read here its fields reach shade() as Params.
+  --
+  -- One row variable rather than three locals because vec3 is a composite, and
+  -- PL/pgSQL will not put a composite in a multiple-item INTO list.
+  sk   sky%ROWTYPE;
 BEGIN
   cw  := cam_w(p_from, p_at);
   cu  := cam_u(cw);
   cv  := cam_v(cw, cu);
   cth := tan(radians(p_fov) / 2.0);
+
+  SELECT * INTO sk FROM sky;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'the sky table is empty; one row is required (see sky_reset)';
+  END IF;
 
   -- Every table here is TEMP, which is what lets two sessions render at once;
   -- see the note above.  Only `img` can survive a previous call -- the scratch
@@ -640,7 +652,8 @@ BEGIN
                           hit_of(h.t, h.mat, h.hx, h.hy, h.hz,
                                  h.nx, h.ny, h.nz, h.back),
                           v3(h.ax, h.ay, h.az), m,
-                          coalesce(e.rad, ROW(0,0,0)::vec3))
+                          coalesce(e.rad, ROW(0,0,0)::vec3),
+                          sk.horizon, sk.zenith, sk.fill)
              OFFSET 0) AS sh(c)
       GROUP BY h.px, h.py
     ) AS q(px, py, sr, sg, sb) ON q.px = s.px AND q.py = s.py;

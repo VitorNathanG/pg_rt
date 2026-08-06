@@ -215,7 +215,14 @@ $$ LANGUAGE sql IMMUTABLE PARALLEL SAFE;
 -- itself over the threshold, so the failure cascades up the whole expression.
 -- Bound to locals every operand is a Param, and the entire arithmetic folds
 -- into one expression tree with no calls in it.
-CREATE FUNCTION shade(d vec3, h hit, att vec3, m material, e vec3) RETURNS vec3 AS $$
+-- The sky arrives as three arguments rather than being read from the table
+-- here.  This function runs once per hit, and a table read inside it would be
+-- one lookup per hit and would make the whole thing STABLE; render() reads the
+-- single row once per frame and passes the values down, exactly as it does
+-- with the camera basis, so they land here as Params and fold away.
+CREATE FUNCTION shade(d vec3, h hit, att vec3, m material, e vec3,
+                      sky_lo vec3, sky_hi vec3, sky_fill float8)
+RETURNS vec3 AS $$
 DECLARE
   bg   vec3;
   alb  vec3;
@@ -226,7 +233,7 @@ BEGIN
   -- discs painted on that sky are in `e` as well -- looking at a light is the
   -- one way a miss is lit.
   IF (h).mat = 0 THEN
-    bg := sky_bg(d);
+    bg := sky_bg(d, sky_lo, sky_hi);
     RETURN att * (bg + e);
   END IF;
 
@@ -234,10 +241,10 @@ BEGIN
     -- Lambertian diffuse under the lights plus a sky fill term.  The (1 - kr)
     -- factor is the energy *not* handed to the reflection child.
     alb  := mat_albedo(m, (h).p);
-    bg   := sky_bg((h).n);
+    bg   := sky_bg((h).n, sky_lo, sky_hi);
     fres := 1.0 - least(m.kr_max,
                         fresnel_schlick(-v3_dot(d, (h).n), m.f0));
-    lit  := att * alb * (e + bg * 0.09);
+    lit  := att * alb * (e + bg * sky_fill);
     RETURN lit * fres;
   END IF;
 

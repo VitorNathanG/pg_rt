@@ -181,10 +181,73 @@ BEGIN
   RETURN id;
 END $$ LANGUAGE plpgsql;
 
-CREATE FUNCTION sky_bg(d vec3) RETURNS vec3 AS $$
-  SELECT ROW(0.20, 0.40, 0.86)::vec3 * greatest((d).y, 0.0)
-       + ROW(0.62, 0.76, 0.94)::vec3 * (1.0 - greatest((d).y, 0.0))
+-- ---------------------------------------------------------------------------
+-- The environment.
+--
+-- One row, because a scene has one sky.  The `one` column with its CHECK is
+-- what enforces that: a second INSERT collides on the primary key rather than
+-- quietly giving the renderer two skies to choose between.
+--
+-- This was three constants compiled into sky_bg, and they were the one part of
+-- a scene that a scene could not state.  That is a real limit rather than a
+-- tidiness complaint.  Every metal in a frame shows the environment rather than
+-- itself -- a mirror reflecting a bright uniform sky is a bright uniform
+-- rectangle, which is exactly what a mirror is not -- so with the sky nailed
+-- to daylight blue there was no way to light a dark interior, and no way to
+-- stop chrome and gold from being pushed toward white.
+--
+-- `fill` is how much of that sky a diffuse surface picks up as ambient.  It is
+-- separate from the two colours rather than folded into them because the two
+-- things genuinely come apart: a bright overcast sky with little bounce and a
+-- dark room with a lot are both ordinary, and neither is expressible if the
+-- only knob is brightness.  0.09 is what shade() used to hardcode.
+-- ---------------------------------------------------------------------------
+CREATE TABLE sky (
+  one     boolean PRIMARY KEY DEFAULT true CHECK (one),
+  horizon vec3   NOT NULL DEFAULT ROW(0.62, 0.76, 0.94)::vec3,
+  zenith  vec3   NOT NULL DEFAULT ROW(0.20, 0.40, 0.86)::vec3,
+  fill    float8 NOT NULL DEFAULT 0.09 CHECK (fill >= 0.0)
+);
+INSERT INTO sky DEFAULT VALUES;
+
+-- The gradient an escaping ray sees, given the two colours explicitly.
+--
+-- **This is the one the renderer calls**, and the colours arrive as arguments
+-- rather than being read from the table here for the same reason the camera
+-- basis is computed once in render() and passed down: a function that reads a
+-- table is STABLE, cannot fold, and would put a lookup in front of every
+-- escaping ray.  Read once per frame and handed in, the values are Params and
+-- the whole gradient folds into the caller's expression tree.
+CREATE FUNCTION sky_bg(d vec3, horizon vec3, zenith vec3) RETURNS vec3 AS $$
+  SELECT zenith * greatest((d).y, 0.0)
+       + horizon * (1.0 - greatest((d).y, 0.0))
 $$ LANGUAGE sql IMMUTABLE PARALLEL SAFE;
+
+-- The same, reading the scene's own sky.  The renderer does not call this --
+-- see above -- it is the scalar spelling, so the sky can be checked from psql
+-- without having to quote its own colours back at it.
+CREATE FUNCTION sky_bg(d vec3) RETURNS vec3 AS $$
+  SELECT sky_bg(d, s.horizon, s.zenith) FROM sky s
+$$ LANGUAGE sql STABLE PARALLEL SAFE;
+
+-- Setting the sky is an UPDATE of the single row rather than a DELETE and an
+-- INSERT, so a scene that sets only the zenith keeps the horizon it had.
+CREATE FUNCTION sky_set(p_horizon vec3 DEFAULT NULL,
+                        p_zenith  vec3 DEFAULT NULL,
+                        p_fill    float8 DEFAULT NULL) RETURNS void AS $$
+  UPDATE sky SET horizon = coalesce(p_horizon, horizon),
+                 zenith  = coalesce(p_zenith,  zenith),
+                 fill    = coalesce(p_fill,    fill);
+$$ LANGUAGE sql;
+
+-- Back to daylight.  Spelled out rather than deleting the row and re-inserting
+-- it, because the defaults live in the table definition and a scene that reset
+-- the sky by deleting would leave the renderer with no row at all.
+CREATE FUNCTION sky_reset() RETURNS void AS $$
+  UPDATE sky SET horizon = ROW(0.62, 0.76, 0.94)::vec3,
+                 zenith  = ROW(0.20, 0.40, 0.86)::vec3,
+                 fill    = 0.09;
+$$ LANGUAGE sql;
 
 -- The disc one light paints on the sky, for a ray leaving along d.
 --
@@ -239,6 +302,11 @@ BEGIN
   PERFORM scene_clear();
   DELETE FROM material;
   DELETE FROM light;
+  -- The sky is scene state like the lights are, so the scene that resets
+  -- everything else resets it too.  scene_clear() deliberately does not: it
+  -- empties the geometry and leaves the lighting alone, and the sky is part of
+  -- the lighting.
+  PERFORM sky_reset();
 
   -- One key light, placed behind and to the side of the subjects rather than
   -- over the camera's shoulder: a frontal light throws every shadow behind the

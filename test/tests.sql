@@ -1113,6 +1113,89 @@ SELECT ok(bool_and(sky_dir = v3_unit(p) AND near(v3_len(sky_dir), 1.0)),
           'every light carries a unit direction matching its position')
 FROM light;
 
+\echo
+\echo == the sky ==
+
+-- A scene has one sky, and the primary key is what says so.  Two rows would
+-- not raise anywhere else: render() reads the row with a bare SELECT INTO and
+-- would silently take whichever one the scan happened to hand back first.
+SELECT ok((SELECT count(*) FROM sky) = 1, 'the sky is exactly one row');
+SELECT ok(raises($$INSERT INTO sky (horizon) VALUES (ROW(1,0,0)::vec3)$$),
+          'a second sky row is refused');
+
+-- The endpoints of the gradient, which are what the two colours mean.  Down is
+-- the horizon colour rather than an extrapolation past it, because the
+-- interpolant is clamped at zero -- a ray aimed at the floor that misses every
+-- object must not come back with a negative amount of zenith in it.
+SELECT ok(near(v3_len(sky_bg(v3(0,1,0),  v3(0.1,0.2,0.3), v3(0.7,0.8,0.9))
+                      - v3(0.7,0.8,0.9)), 0.0, 1e-12),
+          'straight up is the zenith colour');
+SELECT ok(near(v3_len(sky_bg(v3(1,0,0),  v3(0.1,0.2,0.3), v3(0.7,0.8,0.9))
+                      - v3(0.1,0.2,0.3)), 0.0, 1e-12),
+          'the horizon is the horizon colour');
+SELECT ok(near(v3_len(sky_bg(v3(0,-1,0), v3(0.1,0.2,0.3), v3(0.7,0.8,0.9))
+                      - v3(0.1,0.2,0.3)), 0.0, 1e-12),
+          'looking down is clamped to the horizon, not extrapolated past it');
+
+-- The one-argument spelling is the scalar convenience and has to agree with
+-- the one the renderer calls, or psql and the frame disagree about the sky.
+SELECT sky_set(ROW(0.30, 0.10, 0.05)::vec3, ROW(0.02, 0.03, 0.09)::vec3, 0.4);
+SELECT ok(bool_and(near(v3_len(sky_bg(q.d) - sky_bg(q.d, s.horizon, s.zenith)),
+                        0.0, 1e-12)),
+          'sky_bg reading the table agrees with sky_bg given the colours')
+FROM sky s, (VALUES (v3(0,1,0)), (v3(1,0,0)), (v3(0,-1,0)), (v3(0.3,0.6,0.2)))
+       AS q(d);
+
+-- Setting one field leaves the others alone, so a scene can darken the zenith
+-- without having to restate a horizon it was happy with.
+SELECT sky_set(p_fill => 0.02);
+SELECT ok((SELECT near(fill, 0.02) FROM sky)
+      AND (SELECT near(v3_len(horizon - ROW(0.30,0.10,0.05)::vec3), 0.0, 1e-12)
+             FROM sky),
+          'sky_set changes only the fields it is given');
+
+SELECT sky_reset();
+SELECT ok((SELECT near(v3_len(horizon - ROW(0.62,0.76,0.94)::vec3), 0.0, 1e-12)
+                AND near(v3_len(zenith - ROW(0.20,0.40,0.86)::vec3), 0.0, 1e-12)
+                AND near(fill, 0.09) FROM sky),
+          'sky_reset restores daylight');
+
+-- The claim the whole feature rests on: a scene can darken its environment,
+-- and the frame gets darker.  Rendering it is the only honest check -- the sky
+-- reaches a pixel three ways, as the background behind a miss, as the ambient
+-- fill on a diffuse surface, and as whatever a metal reflects, and a test on
+-- the function alone would miss any of the three being left unwired.
+-- render() drops and recreates `img`, so it cannot be called from inside a
+-- query that is also reading it -- that raises "being used by active queries".
+-- Every render below is its own statement for that reason.
+SELECT render(48, 32, 1, 3);
+CREATE TEMP TABLE sky_bright AS SELECT avg(r + g + b) AS lum FROM img;
+
+SELECT sky_set(ROW(0.05, 0.05, 0.06)::vec3, ROW(0.01, 0.01, 0.02)::vec3);
+SELECT render(48, 32, 1, 3);
+SELECT ok((SELECT avg(r + g + b) FROM img) < lum * 0.65,
+          'a scene that darkens its sky renders darker')
+FROM sky_bright;
+
+-- Background and fill are separate knobs, and this is what separates them: the
+-- sky the camera sees directly is untouched while the ambient on the floor
+-- goes to nothing.  Folded into one brightness, this would be impossible.
+SELECT sky_reset();
+SELECT render(48, 32, 1, 3);
+CREATE TEMP TABLE sky_fill_on AS
+SELECT (SELECT avg(r + g + b) FROM img WHERE y < 6)  AS top,
+       (SELECT avg(r + g + b) FROM img WHERE y > 25) AS bottom;
+
+SELECT sky_set(p_fill => 0.0);
+SELECT render(48, 32, 1, 3);
+SELECT ok((SELECT near(avg(r + g + b), top, 1.0) FROM img WHERE y < 6)
+      AND (SELECT avg(r + g + b) FROM img WHERE y > 25) < bottom - 3.0,
+          'fill dims the floor without touching the sky behind it')
+FROM sky_fill_on;
+
+DROP TABLE sky_bright, sky_fill_on;
+SELECT sky_reset();
+SELECT render(48, 32, 1, 3);
 
 -- A light at the origin has no direction, so it is refused rather than
 -- silently producing a NULL that would poison the radiance sum.

@@ -30,7 +30,7 @@ whose neighbours disagreed with them, which were traced again at four. That is
 ```bash
 docker compose up -d      # PostgreSQL 19
 ./load.sh                 # install the engine and build the default scene
-./test.sh                 # 205 checks on the codecs, the geometry and the optics
+./test.sh                 # 215 checks on the codecs, the geometry and the optics
 ./render.sh 600 400 2 5   # width height samples-per-axis max-depth -> out.png
 ```
 
@@ -108,6 +108,28 @@ INSERT INTO light (name, p, col, pow) VALUES
 background as well as on the surfaces it lights. Keeping that on the light
 rather than in the sky is what holds the two consistent: move the light and its
 reflection moves with it.
+
+The sky itself is scene state — one row, two colours and an ambient term:
+
+```sql
+SELECT sky_set(ROW(0.085, 0.092, 0.115)::vec3,   -- at the horizon
+               ROW(0.022, 0.026, 0.045)::vec3,   -- at the zenith
+               0.34);                            -- ambient a diffuse surface gathers
+SELECT sky_reset();                              -- back to daylight
+```
+
+This matters more than a background colour usually does, because every specular
+surface in a frame shows its environment rather than itself: under a fixed
+bright sky a mirror is a bright rectangle and gold is pushed toward white, no
+matter what the lights do. `fill` is a separate knob from the two colours
+because the two genuinely come apart — a bright overcast sky with little bounce
+and a small dark room with a lot are both ordinary, and neither is expressible
+if the only control is brightness.
+
+`render()` reads that row once per frame and passes the values down, the same
+way it does the camera basis. Reading it inside the shading function instead
+would be a table lookup in front of every escaping ray, and would make the
+function `STABLE` so the gradient could no longer fold into its caller.
 
 A light can also have a size, which is what makes a shadow soft. The default
 scene's key is a two-unit panel rather than a point, so this is what
@@ -499,11 +521,11 @@ once.
 | `sql/02_gif.sql` | median-cut quantiser, ordered dither, LZW both ways, GIF framing |
 | `sql/02_png.sql` | CRC-32, the five scanline filters, PNG chunk framing, PNG decoding |
 | `sql/03_mesh.sql` | mesh/material/triangle tables, transforms, intersection, BVH, OBJ loader |
-| `sql/04_scene.sql` | the light table, area-light sampling, sky, the default scene |
+| `sql/04_scene.sql` | the light table, area-light sampling, the sky, the default scene |
 | `sql/05_trace.sql` | Fresnel, absorption, direct lighting, ray spawning |
 | `sql/06_render.sql` | camera, tone mapping, the bounce loop |
 | `sql/07_frame.sql` | the frame table, the render that stores its result, the queue |
-| `test/tests.sql` | 205 checks |
+| `test/tests.sql` | 215 checks |
 | `examples/` | a torus OBJ, the scene that loads it, a camera orbit and its GIF, a moving scene |
 | [`research/`](research) | the measurements behind the design |
 
@@ -541,6 +563,9 @@ once.
   the solid angle it subtends instead would cut the noise at the same ray
   count. The specular response is averaged rather than importance-sampled as
   well, so a large panel dims the chrome highlight rather than broadening it.
+* The sky is a two-colour vertical gradient and nothing else — no image-based
+  lighting, no sun disc of its own, no horizon detail. A scene can set its
+  colours but not its shape.
 * An emitter has no appearance of its own. `sky_k` paints a distant disc
   measured from the world origin, which is the approximation a *near* softbox
   breaks: the panel lights the scene from one place and is reflected as if it
