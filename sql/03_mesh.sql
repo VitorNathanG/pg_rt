@@ -80,13 +80,31 @@ CREATE FUNCTION m34_identity() RETURNS mat34
   AS $$ SELECT ROW(1,0,0,0, 0,1,0,0, 0,0,1,0)::mat34 $$
   LANGUAGE sql IMMUTABLE PARALLEL SAFE;
 
--- Scale, then yaw about Y, then translate -- the same order v3_place() bakes
--- into vertices, so the two are interchangeable and a scene can be written
--- either way.
-CREATE FUNCTION m34_place(s float8, yaw float8, at vec3) RETURNS mat34 AS $$
-  SELECT ROW( s * cos(yaw), 0.0, s * sin(yaw), (at).x,
-              0.0,          s,   0.0,          (at).y,
-             -s * sin(yaw), 0.0, s * cos(yaw), (at).z)::mat34
+-- Scale, then pitch about X, then yaw about Y, then translate -- the same
+-- order v3_place() bakes into vertices, so the two are interchangeable and a
+-- scene can be written either way.
+--
+-- The pitch is what lets a scene stand a surface up.  mesh_add_quad() builds
+-- its quad in the XZ plane because a ground plane is what a quad is nearly
+-- always for, so without a rotation about X there is no way to express a wall
+-- or a mirror except by writing the twelve matrix entries out by hand in the
+-- scene file -- which is both unreadable and unchecked.  v3_place() has taken
+-- a pitch since meshes could be loaded from OBJ; this is the same argument in
+-- the same position, and its absence here was an asymmetry rather than a
+-- decision.
+CREATE FUNCTION m34_place(s float8, yaw float8, at vec3,
+                          pitch float8 DEFAULT 0.0) RETURNS mat34 AS $$
+  SELECT ROW( s * cos(yaw),
+              s * sin(pitch) * sin(yaw),
+              s * cos(pitch) * sin(yaw),  (at).x,
+
+              0.0,
+              s * cos(pitch),
+             -s * sin(pitch),             (at).y,
+
+             -s * sin(yaw),
+              s * sin(pitch) * cos(yaw),
+              s * cos(pitch) * cos(yaw),  (at).z)::mat34
 $$ LANGUAGE sql IMMUTABLE PARALLEL SAFE;
 
 -- Independent scale per axis, which is the case that makes normals interesting.

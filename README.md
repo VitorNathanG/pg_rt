@@ -30,7 +30,7 @@ whose neighbours disagreed with them, which were traced again at four. That is
 ```bash
 docker compose up -d      # PostgreSQL 19
 ./load.sh                 # install the engine and build the default scene
-./test.sh                 # 202 checks on the codecs, the geometry and the optics
+./test.sh                 # 205 checks on the codecs, the geometry and the optics
 ./render.sh 600 400 2 5   # width height samples-per-axis max-depth -> out.png
 ```
 
@@ -503,7 +503,7 @@ once.
 | `sql/05_trace.sql` | Fresnel, absorption, direct lighting, ray spawning |
 | `sql/06_render.sql` | camera, tone mapping, the bounce loop |
 | `sql/07_frame.sql` | the frame table, the render that stores its result, the queue |
-| `test/tests.sql` | 202 checks |
+| `test/tests.sql` | 205 checks |
 | `examples/` | a torus OBJ, the scene that loads it, a camera orbit and its GIF, a moving scene |
 | [`research/`](research) | the measurements behind the design |
 

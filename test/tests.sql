@@ -722,6 +722,7 @@ SELECT ok(bool_and(near((rt).x, (p).x, 1e-12)
           'a transform composed with its inverse is the identity on points')
 FROM (VALUES (v3(1,2,3)), (v3(-4,0.5,7)), (v3(0,0,0))) AS q(p),
      (VALUES (m34_place(2.0, 0.7, v3(3,-1,4))),
+             (m34_place(1.3, -0.4, v3(0,2,-1), 0.9)),
              (m34_scale(0.5, 3.0, 2.0, v3(-2,1,0)))) AS x(m),
      LATERAL (SELECT m34_point(m34_inverse(x.m), (f).x, (f).y, (f).z)
               FROM (SELECT m34_point(x.m, (q.p).x, (q.p).y, (q.p).z)) AS s(f))
@@ -731,6 +732,47 @@ FROM (VALUES (v3(1,2,3)), (v3(-4,0.5,7)), (v3(0,0,0))) AS q(p),
 -- failure is far easier to read here than as a frame full of NaN.
 SELECT ok(raises($$SELECT m34_inverse(m34_scale(1.0, 0.0, 1.0, v3(0,0,0)))$$),
           'a singular transform is refused rather than returning infinities');
+
+-- A scene may state a placement either way -- as a transform carried on the
+-- mesh, or baked into the vertices at load -- so the two spellings have to be
+-- the same map.  Pitch is the argument that makes the order observable: about
+-- X and then about Y is not the map the reverse order gives, so a disagreement
+-- here moves a mesh depending only on how its placement was written.  The
+-- cases below include a zero pitch, a zero yaw, and both turned on together,
+-- because it is the composition that is easy to get backwards.
+SELECT ok(bool_and(near((r.m).x, (c.b).x, 1e-12)
+              AND near((r.m).y, (c.b).y, 1e-12)
+              AND near((r.m).z, (c.b).z, 1e-12)),
+          'm34_place pitches and yaws in the order v3_place bakes')
+FROM (VALUES (v3(1,2,3)), (v3(-4,0.5,7)), (v3(0.3,-2,0))) AS q(p),
+     (VALUES (1.0, 0.0, 0.0), (2.0, 0.7, 0.0), (0.5, 0.0, 1.1),
+             (1.3, -0.4, 0.9), (1.0, 2.0, -1.5)) AS x(s, yaw, pitch),
+     LATERAL (SELECT m34_point(m34_place(x.s, x.yaw, v3(3,-1,4), x.pitch),
+                               (q.p).x, (q.p).y, (q.p).z)) AS r(m),
+     LATERAL (SELECT v3_place(q.p, x.s, x.yaw, v3(3,-1,4), x.pitch)) AS c(b);
+
+-- Left out, the new argument has to rebuild exactly the matrix this function
+-- returned before it existed, or every scene and animation written against the
+-- old three-argument spelling moves the first time it is loaded.
+SELECT ok(bool_and(n.m = o.m), 'an omitted pitch builds the matrix it always did')
+FROM (VALUES (2.0, 0.7), (1.0, 0.0), (0.5, -1.3)) AS x(s, yaw),
+     LATERAL (SELECT m34_place(x.s, x.yaw, v3(3,-1,4))) AS n(m),
+     LATERAL (SELECT ROW( x.s * cos(x.yaw), 0.0, x.s * sin(x.yaw),  3.0,
+                          0.0,              x.s, 0.0,              -1.0,
+                         -x.s * sin(x.yaw), 0.0, x.s * cos(x.yaw),  4.0)::mat34)
+       AS o(m);
+
+-- What the pitch is for.  mesh_add_quad builds in the XZ plane, so a quarter
+-- turn about X is the difference between a floor and a wall -- and a wall is
+-- what a mirror needs.  Every corner has to land in the z = 0 plane, and the
+-- quad has to keep its size while it gets there.
+SELECT ok(bool_and(near((c.q).z, 0.0, 1e-12))
+      AND near(max(abs((c.q).y)), 2.0, 1e-12)
+      AND near(max(abs((c.q).x)), 2.0, 1e-12),
+          'a quarter turn of pitch stands a ground quad up into a wall')
+FROM (VALUES (v3(-2,0,-2)), (v3(-2,0,2)), (v3(2,0,2)), (v3(2,0,-2))) AS p(v),
+     LATERAL (SELECT m34_point(m34_place(1.0, 0.0, v3(0,0,0), radians(90.0)),
+                               (p.v).x, (p.v).y, (p.v).z)) AS c(q);
 
 -- make_hit normalises the transformed normal itself, so it takes the raw one.
 -- If these two ever disagree in direction the renderer and every other caller
@@ -1070,6 +1112,7 @@ SELECT ok(near(v3_maxc(sky(v3_unit((l_key()).p)) - sky_bg(v3_unit((l_key()).p)))
 SELECT ok(bool_and(sky_dir = v3_unit(p) AND near(v3_len(sky_dir), 1.0)),
           'every light carries a unit direction matching its position')
 FROM light;
+
 
 -- A light at the origin has no direction, so it is refused rather than
 -- silently producing a NULL that would poison the radiance sum.
