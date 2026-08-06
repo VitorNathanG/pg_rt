@@ -526,7 +526,7 @@ once.
 | `sql/06_render.sql` | camera, tone mapping, the bounce loop |
 | `sql/07_frame.sql` | the frame table, the render that stores its result, the queue |
 | `test/tests.sql` | 215 checks |
-| `examples/` | a torus OBJ, the scene that loads it, a camera orbit and its GIF, a moving scene |
+| `examples/` | the OBJ meshes, the scenes that load them, a camera orbit and its GIF, a moving scene |
 | [`research/`](research) | the measurements behind the design |
 
 ## Notes and limitations
