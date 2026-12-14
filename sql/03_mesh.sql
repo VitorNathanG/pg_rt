@@ -47,7 +47,14 @@ CREATE TABLE material (
   spec_e  float8 NOT NULL DEFAULT 260.0,                -- specular exponent
   spec_k  float8 NOT NULL DEFAULT 2.0,                  -- specular strength
   f0      float8 NOT NULL DEFAULT 0.045,                -- reflectance head-on
-  kr_max  float8 NOT NULL DEFAULT 1.0                   -- reflectance ceiling
+  kr_max  float8 NOT NULL DEFAULT 1.0,                  -- reflectance ceiling
+  CHECK ((ior).x > 0.0 AND (ior).y > 0.0 AND (ior).z > 0.0),
+  CHECK ((absorb).x >= 0.0 AND (absorb).y >= 0.0 AND (absorb).z >= 0.0),
+  CHECK (checker >= 0.0),
+  CHECK (spec_e > 0.0),
+  CHECK (spec_k >= 0.0),
+  CHECK (f0 >= 0.0 AND f0 <= 1.0),
+  CHECK (kr_max >= 0.0 AND kr_max <= 1.0)
 );
 
 -- ---------------------------------------------------------------------------
@@ -926,9 +933,12 @@ $$ LANGUAGE sql;
 -- Wavefront OBJ.
 --
 -- Supports v / vn / f, faces as any polygon (fan-triangulated), corner
--- references in all of the 1, 1/2, 1//3 and 1/2/3 spellings, and negative
--- (relative) indices.  Everything else in the format is ignored, which is
--- enough to read what a modeller exports as a plain triangle mesh.
+-- references in all of the 1, 1/2, 1//3 and 1/2/3 spellings, negative
+-- (relative) indices resolved against the vertices and normals defined before
+-- the face line, and comments beginning with # anywhere on a line.  Malformed
+-- faces and out-of-range references are refused instead of silently dropping
+-- geometry.  Everything else in the format is ignored, which is enough to read
+-- what a modeller exports as a plain triangle mesh.
 -- ---------------------------------------------------------------------------
 
 CREATE FUNCTION mesh_load_obj(p_name text, p_material text, p_obj text,
@@ -941,58 +951,141 @@ DECLARE
   m_id int := mesh_new(p_name, p_material);
   n_tri int;
   n_norm int;
+  rec record;
 BEGIN
+  -- Strip comments and all surrounding whitespace before tokenizing so an
+  -- inline `#` or a tab-indented line does not become a face token.  Keep the
+  -- original line numbers for errors.
+  CREATE TEMP TABLE rt_obj_tok ON COMMIT DROP AS
   WITH ln AS (
-    SELECT i, btrim(l) AS l
-    FROM regexp_split_to_table(p_obj, E'\r?\n') WITH ORDINALITY AS s(l, i)
-  ), tok AS (
-    SELECT i, regexp_split_to_array(l, E'\\s+') AS w FROM ln WHERE l <> ''
-  ), vert AS (
-    SELECT row_number() OVER (ORDER BY i) AS vi,
-           v3_place(ROW(w[2]::float8, w[3]::float8, w[4]::float8)::vec3,
-                    p_scale, p_yaw, p_at, p_pitch) AS p
-    FROM tok WHERE w[1] = 'v'
-  ), norm AS (
-    SELECT row_number() OVER (ORDER BY i) AS ni,
-           -- Normals rotate but must not scale or translate.
-           v3_rot(ROW(w[2]::float8, w[3]::float8, w[4]::float8)::vec3,
-                  p_yaw, p_pitch) AS n
-    FROM tok WHERE w[1] = 'vn'
-  ), sizes AS (
-    SELECT (SELECT count(*) FROM vert) AS nv, (SELECT count(*) FROM norm) AS nn
-  ), face AS (
-    -- Fan-triangulate: corner 1 pairs with each adjacent pair after it.
-    SELECT w[2] AS c0, w[k] AS c1, w[k + 1] AS c2
-    FROM tok, LATERAL generate_series(3, array_length(w, 1) - 1) g(k)
-    WHERE w[1] = 'f' AND array_length(w, 1) >= 4
-  ), ref AS (
-    SELECT
-      -- A negative OBJ index counts back from the end of the list so far.
-      (SELECT CASE WHEN x < 0 THEN s.nv + x + 1 ELSE x END
-       FROM (SELECT split_part(f.c0, '/', 1)::int) AS q(x)) AS v0,
-      (SELECT CASE WHEN x < 0 THEN s.nv + x + 1 ELSE x END
-       FROM (SELECT split_part(f.c1, '/', 1)::int) AS q(x)) AS v1,
-      (SELECT CASE WHEN x < 0 THEN s.nv + x + 1 ELSE x END
-       FROM (SELECT split_part(f.c2, '/', 1)::int) AS q(x)) AS v2,
-      (SELECT CASE WHEN x < 0 THEN s.nn + x + 1 ELSE x END
-       FROM (SELECT nullif(split_part(f.c0, '/', 3), '')::int) AS q(x)) AS n0,
-      (SELECT CASE WHEN x < 0 THEN s.nn + x + 1 ELSE x END
-       FROM (SELECT nullif(split_part(f.c1, '/', 3), '')::int) AS q(x)) AS n1,
-      (SELECT CASE WHEN x < 0 THEN s.nn + x + 1 ELSE x END
-       FROM (SELECT nullif(split_part(f.c2, '/', 3), '')::int) AS q(x)) AS n2
-    FROM face f, sizes s
+    SELECT i,
+           regexp_replace(split_part(l, '#', 1), E'^\\s+|\\s+$', '', 'g') AS l
+    FROM regexp_split_to_table(p_obj, E'\r\n|\r|\n') WITH ORDINALITY AS s(l, i)
   )
+  SELECT i, regexp_split_to_array(l, E'\\s+') AS w
+  FROM ln WHERE l <> '';
+
+  SELECT i, w[1] AS kind INTO rec
+  FROM rt_obj_tok
+  WHERE w[1] IN ('v', 'vn') AND array_length(w, 1) < 4
+  ORDER BY i LIMIT 1;
+  IF FOUND THEN
+    RAISE EXCEPTION 'mesh % : OBJ % line % needs three coordinates',
+      p_name, rec.kind, rec.i;
+  END IF;
+
+  CREATE TEMP TABLE rt_obj_v ON COMMIT DROP AS
+  SELECT row_number() OVER (ORDER BY i) AS vi, i,
+         v3_place(ROW(w[2]::float8, w[3]::float8, w[4]::float8)::vec3,
+                  p_scale, p_yaw, p_at, p_pitch) AS p
+  FROM rt_obj_tok WHERE w[1] = 'v';
+
+  CREATE TEMP TABLE rt_obj_vn ON COMMIT DROP AS
+  SELECT row_number() OVER (ORDER BY i) AS ni, i,
+         -- Normals rotate but must not scale or translate.
+         v3_rot(ROW(w[2]::float8, w[3]::float8, w[4]::float8)::vec3,
+                p_yaw, p_pitch) AS n
+  FROM rt_obj_tok WHERE w[1] = 'vn';
+
+  -- Counts at each face line are what negative indices are relative to.  The
+  -- window runs over every line before filtering to faces, so nv, nt and nn
+  -- are the totals defined up to and including the face's line.
+  CREATE TEMP TABLE rt_obj_face ON COMMIT DROP AS
+  SELECT i, w, nv, nt, nn
+  FROM (
+    SELECT i, w,
+           count(*) FILTER (WHERE w[1] = 'v')  OVER (ORDER BY i) AS nv,
+           count(*) FILTER (WHERE w[1] = 'vt') OVER (ORDER BY i) AS nt,
+           count(*) FILTER (WHERE w[1] = 'vn') OVER (ORDER BY i) AS nn
+    FROM rt_obj_tok
+  ) q
+  WHERE w[1] = 'f';
+
+  SELECT i INTO rec FROM rt_obj_face WHERE array_length(w, 1) < 4
+  ORDER BY i LIMIT 1;
+  IF FOUND THEN
+    RAISE EXCEPTION 'mesh % : OBJ face on line % needs at least three vertices',
+      p_name, rec.i;
+  END IF;
+
+  CREATE TEMP TABLE rt_obj_corner ON COMMIT DROP AS
+  SELECT f.i, k, f.w[k] AS tok, f.nv, f.nt, f.nn,
+         string_to_array(f.w[k], '/') AS p
+  FROM rt_obj_face f
+  CROSS JOIN LATERAL generate_series(2, array_length(f.w, 1)) AS g(k);
+
+  -- Validate every corner before inserting anything.  Positive indices are
+  -- absolute against the whole file; negative indices are relative to the
+  -- counts at the face line.
+  CREATE TEMP TABLE rt_obj_ref ON COMMIT DROP AS
+  WITH parsed AS (
+    SELECT c.i, c.k, c.tok, c.nv, c.nt, c.nn, c.p,
+           (SELECT count(*) FROM rt_obj_v)  AS total_nv,
+           (SELECT count(*) FROM rt_obj_tok WHERE w[1] = 'vt') AS total_nt,
+           (SELECT count(*) FROM rt_obj_vn) AS total_nn,
+           array_length(c.p, 1) AS np,
+           CASE WHEN c.p[1] ~ '^-?[0-9]+$' THEN c.p[1]::int END AS vi0,
+           CASE WHEN (array_length(c.p, 1) = 2
+                      OR (array_length(c.p, 1) = 3 AND c.p[2] <> ''))
+                 AND c.p[2] ~ '^-?[0-9]+$'
+                THEN c.p[2]::int END AS vti0,
+           CASE WHEN array_length(c.p, 1) = 3 AND c.p[3] ~ '^-?[0-9]+$'
+                THEN c.p[3]::int END AS ni0
+    FROM rt_obj_corner c
+  )
+  SELECT i, k, tok,
+         CASE WHEN np BETWEEN 1 AND 3
+               AND vi0 IS NOT NULL
+               AND (np = 1
+                    OR (np = 2 AND p[2] ~ '^-?[0-9]+$')
+                    OR (np = 3 AND (p[2] = '' OR p[2] ~ '^-?[0-9]+$')
+                                AND ni0 IS NOT NULL))
+              THEN true ELSE false END AS ok_syntax,
+         CASE WHEN vi0 < 0 THEN nv + vi0 + 1 ELSE vi0 END AS vi,
+         CASE WHEN vti0 IS NULL THEN NULL
+              WHEN vti0 < 0 THEN nt + vti0 + 1 ELSE vti0 END AS vti,
+         CASE WHEN ni0 IS NULL THEN NULL
+              WHEN ni0 < 0 THEN nn + ni0 + 1 ELSE ni0 END AS ni,
+         CASE WHEN vi0 < 0 THEN nv ELSE total_nv END AS max_v,
+         CASE WHEN vti0 IS NULL THEN NULL
+              WHEN vti0 < 0 THEN nt ELSE total_nt END AS max_t,
+         CASE WHEN ni0 < 0 THEN nn ELSE total_nn END AS max_n
+  FROM parsed;
+
+  SELECT i, tok,
+         CASE WHEN NOT ok_syntax THEN 'malformed corner'
+              WHEN vi IS NULL OR vi < 1 OR vi > max_v THEN 'vertex index out of range'
+              WHEN vti IS NOT NULL AND (vti < 1 OR vti > max_t)
+                   THEN 'texture index out of range'
+              ELSE 'normal index out of range' END AS reason
+  INTO rec
+  FROM rt_obj_ref
+  WHERE NOT ok_syntax
+     OR vi IS NULL OR vi < 1 OR vi > max_v
+     OR (vti IS NOT NULL AND (vti < 1 OR vti > max_t))
+     OR (ni IS NOT NULL AND (ni < 1 OR ni > max_n))
+  ORDER BY i, k LIMIT 1;
+  IF FOUND THEN
+    RAISE EXCEPTION 'mesh % : invalid OBJ face corner % on line % (%)',
+      p_name, rec.tok, rec.i, rec.reason;
+  END IF;
+
   INSERT INTO tri (mesh_id, a, b, c, na, nb, nc)
   SELECT m_id, a.p, b.p, c.p, na.n, nb.n, nc.n
-  FROM ref r
-       JOIN vert a ON a.vi = r.v0
-       JOIN vert b ON b.vi = r.v1
-       JOIN vert c ON c.vi = r.v2
-       LEFT JOIN norm na ON na.ni = r.n0
-       LEFT JOIN norm nb ON nb.ni = r.n1
-       LEFT JOIN norm nc ON nc.ni = r.n2;
+  FROM rt_obj_face f
+  JOIN rt_obj_ref c0 ON c0.i = f.i AND c0.k = 2
+  CROSS JOIN LATERAL generate_series(3, array_length(f.w, 1) - 1) AS g(k)
+  JOIN rt_obj_ref c1 ON c1.i = f.i AND c1.k = g.k
+  JOIN rt_obj_ref c2 ON c2.i = f.i AND c2.k = g.k + 1
+  JOIN rt_obj_v a ON a.vi = c0.vi
+  JOIN rt_obj_v b ON b.vi = c1.vi
+  JOIN rt_obj_v c ON c.vi = c2.vi
+  LEFT JOIN rt_obj_vn na ON na.ni = c0.ni
+  LEFT JOIN rt_obj_vn nb ON nb.ni = c1.ni
+  LEFT JOIN rt_obj_vn nc ON nc.ni = c2.ni;
 
   SELECT count(*), count(na) INTO n_tri, n_norm FROM tri WHERE mesh_id = m_id;
+  DROP TABLE rt_obj_tok, rt_obj_v, rt_obj_vn, rt_obj_face, rt_obj_corner, rt_obj_ref;
   IF n_tri = 0 THEN
     RAISE EXCEPTION 'mesh % : no faces found in the OBJ text', p_name;
   END IF;

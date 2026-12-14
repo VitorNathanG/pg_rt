@@ -316,10 +316,9 @@ sketch that suggested itself early cannot express it — a recursive term cannot
 index arbitrary earlier rows of its own output.
 
 That is fine, and it is worth being clear about why rather than apologising for
-it. Inflate runs once per image *loaded*, not once per ray. Nothing in the
-renderer calls it. It exists so that a PNG can come *in* — which is what a
-texture would need — and, immediately and less speculatively, so that the test
-suite can ask whether a PNG is correct instead of only how long it is.
+it. Inflate runs once per image decoded, not once per ray. It decodes stored
+frames for GIF assembly and lets the test suite check PNG output instead of
+only its length. It is also what a texture would come *in* through.
 
 The one piece of it that *is* a table is the one the shape suggests: a
 canonical Huffman decoder needs the symbols in canonical order and a count per

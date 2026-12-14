@@ -164,11 +164,19 @@ CREATE FUNCTION light_softbox(p_name text, p_p vec3, p_at vec3,
                               p_sky_e float8 DEFAULT 420.0)
 RETURNS int AS $$
 DECLARE
-  f  vec3 := v3_unit(p_at - p_p);
+  f  vec3;
   up vec3;
   su vec3;
   id int;
 BEGIN
+  IF p_w IS NULL OR p_h IS NULL OR p_w <= 0.0 OR p_h <= 0.0 THEN
+    RAISE EXCEPTION 'light_softbox % : width and height must be positive (got % x %)',
+      p_name, p_w, p_h;
+  END IF;
+  IF (p_at).x = (p_p).x AND (p_at).y = (p_p).y AND (p_at).z = (p_p).z THEN
+    RAISE EXCEPTION 'light_softbox % : position and target must differ', p_name;
+  END IF;
+  f := v3_unit(p_at - p_p);
   -- Any up vector will do except the one parallel to the aim, which would make
   -- the cross product zero and the panel's orientation undefined.
   up := CASE WHEN abs((f).y) > 0.999 THEN ROW(0, 0, 1)::vec3

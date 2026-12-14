@@ -8,7 +8,8 @@
 --
 -- Inflate is here for its own sake as much as for symmetry.  Until it existed
 -- nothing could read an image *into* the database: a PNG on disk was opaque,
--- and so a texture had nowhere to come from.  It is unused today.
+-- and so a texture had nowhere to come from.  It now decodes stored frames
+-- before GIF assembly and lets the tests verify PNG output.
 --
 -- ## The two measurements the whole file is shaped around
 --

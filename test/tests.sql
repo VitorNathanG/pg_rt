@@ -38,6 +38,13 @@ BEGIN
 EXCEPTION WHEN others THEN RETURN true;
 END $$ LANGUAGE plpgsql;
 
+CREATE OR REPLACE FUNCTION raises_matching(stmt text, pattern text) RETURNS boolean AS $$
+BEGIN
+  EXECUTE stmt;
+  RETURN false;
+EXCEPTION WHEN others THEN RETURN SQLERRM ~ pattern;
+END $$ LANGUAGE plpgsql;
+
 -- The default scene's materials, by name.  The optics used to be checked
 -- against global constants; now they are properties of a row, so the tests
 -- read the same row the renderer does.
@@ -560,6 +567,29 @@ DO $x$ BEGIN PERFORM mesh_set_material('ball', 'chrome'); END $x$;
 SELECT ok((SELECT mt.kind FROM mesh m JOIN material mt USING (mat_id)
            WHERE m.name = 'ball') = mat_metal(), 'and reassigned back');
 
+-- Material parameters are validated at the row, where a bad value would
+-- otherwise surface as NaN pixels or silently absorbed light.
+SELECT ok(raises($$INSERT INTO material (name, kind, ior)
+                   VALUES ('bad-ior', mat_glass(), ROW(0,1.5,1.5)::vec3)$$),
+          'a material with a non-positive index of refraction is refused');
+SELECT ok(raises($$INSERT INTO material (name, kind, absorb)
+                   VALUES ('bad-absorb', mat_glass(), ROW(0,-0.1,0)::vec3)$$),
+          'a material with negative absorption is refused');
+SELECT ok(raises($$INSERT INTO material (name, kind, checker)
+                   VALUES ('bad-checker', mat_diffuse(), -1.0)$$),
+          'a material with a negative checker size is refused');
+SELECT ok(raises($$INSERT INTO material (name, kind, spec_e)
+                   VALUES ('bad-spec-e', mat_metal(), 0)$$),
+          'a material with a non-positive specular exponent is refused');
+SELECT ok(raises($$INSERT INTO material (name, kind, spec_k)
+                   VALUES ('bad-spec-k', mat_metal(), -1)$$),
+          'a material with negative specular strength is refused');
+SELECT ok(raises($$INSERT INTO material (name, kind, f0)
+                   VALUES ('bad-f0', mat_metal(), 1.1)$$)
+      AND raises($$INSERT INTO material (name, kind, kr_max)
+                   VALUES ('bad-kr', mat_metal(), 1.1)$$),
+          'material reflectance parameters stay within [0, 1]');
+
 -- Wavefront OBJ: a quad face, explicit normals, and a negative (relative)
 -- index, which are the three spellings most likely to be got wrong.
 --
@@ -615,6 +645,76 @@ SELECT ok(raises($q$SELECT mesh_load_obj('t_bad', 'chrome', 'v 0 0 0')$q$),
           'an OBJ with no faces is rejected rather than loaded empty');
 SELECT ok(raises($q$SELECT mesh_new('t_nomat', 'no-such-material')$q$),
           'an unknown material name is rejected');
+
+-- Negative indices are relative to the counts defined before the face line,
+-- not to the totals at the end of the file.  The later vertex and normal make
+-- the two resolutions disagree.
+DO $x$ BEGIN PERFORM mesh_load_obj('t_inter', 'chrome',
+  E'v 0 0 0 # origin\nv 1 0 0\nv 0 1 0\nvn 0 0 1 # facing\nf -3//-1 -2//-1 -1//-1 # first\nv 5 5 5\nvn 0 1 0\n');
+END $x$;
+SELECT ok(count(*) = 1 AND bool_and(a = v3(0,0,0) AND b = v3(1,0,0)
+               AND c = v3(0,1,0) AND na = v3(0,0,1)),
+          'OBJ negative indices resolve against definitions before the face line')
+FROM tri WHERE mesh_id = (SELECT mesh_id FROM mesh WHERE name = 't_inter');
+
+-- Inline comments and surrounding tabs must not become face tokens.
+DO $x$ BEGIN PERFORM mesh_load_obj('t_comment', 'chrome',
+  E'\tv 0 0 0\t\nv 1 0 0\nv 0 1 0\t\nf 1 2 3 # triangle\t'); END $x$;
+SELECT ok(count(*) = 1, 'an inline comment and tabs on OBJ lines are ignored')
+FROM tri WHERE mesh_id = (SELECT mesh_id FROM mesh WHERE name = 't_comment');
+
+-- A malformed short coordinate line must report the line and its keyword
+-- rather than failing with a subscript error on the record.
+SELECT ok(raises_matching($q$SELECT mesh_load_obj('t_shortv', 'chrome', E'v 0 0')$q$,
+                          'OBJ v line 1 needs three coordinates')
+      AND raises_matching($q$SELECT mesh_load_obj('t_shortvn', 'chrome',
+                          E'v 0 0 0\nvn 0 1')$q$,
+                          'OBJ vn line 2 needs three coordinates'),
+          'a short OBJ vertex or normal line reports the malformed line');
+
+-- Positive indices are absolute and may name vertices defined later in the
+-- file; only negative indices depend on the line.
+DO $x$ BEGIN PERFORM mesh_load_obj('t_fwd', 'chrome',
+  E'v 0 0 0\nv 1 0 0\nf 1 2 3\nv 0 1 0'); END $x$;
+SELECT ok(count(*) = 1 AND bool_and(c = v3(0,1,0)),
+          'OBJ positive indices may reference a later vertex')
+FROM tri WHERE mesh_id = (SELECT mesh_id FROM mesh WHERE name = 't_fwd');
+
+SELECT ok(raises($q$SELECT mesh_load_obj('t_oob', 'chrome',
+  E'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 4')$q$),
+          'an OBJ face referencing a vertex past the file is refused');
+SELECT ok(raises($q$SELECT mesh_load_obj('t_zero', 'chrome',
+  E'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 0')$q$),
+          'an OBJ face with a zero vertex index is refused');
+SELECT ok(raises($q$SELECT mesh_load_obj('t_neg_oob', 'chrome',
+  E'v 0 0 0\nv 1 0 0\nv 0 1 0\nf -4 -3 -2')$q$),
+          'an OBJ negative index past the vertices defined so far is refused');
+SELECT ok(raises($q$SELECT mesh_load_obj('t_short', 'chrome',
+  E'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2')$q$),
+          'an OBJ face with fewer than three corners is refused');
+SELECT ok(raises($q$SELECT mesh_load_obj('t_badcorner', 'chrome',
+  E'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1/ 2 3')$q$)
+      AND raises($q$SELECT mesh_load_obj('t_badcorner2', 'chrome',
+  E'v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nf 1/1/ 2 3')$q$)
+      AND raises($q$SELECT mesh_load_obj('t_badcorner3', 'chrome',
+  E'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1// 2 3')$q$),
+          'an OBJ malformed corner is refused');
+SELECT ok(raises($q$SELECT mesh_load_obj('t_badnorm', 'chrome',
+  E'v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 1\nf 1//2 2//2 3//2')$q$)
+      AND raises($q$SELECT mesh_load_obj('t_zeronorm', 'chrome',
+  E'v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 1\nf 1//0 2//0 3//0')$q$)
+      AND raises($q$SELECT mesh_load_obj('t_negnorm', 'chrome',
+  E'v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 1\nf 1//-2 2//-2 3//-2')$q$),
+          'an OBJ face referencing an invalid normal is refused');
+SELECT ok(raises($q$SELECT mesh_load_obj('t_badvt', 'chrome',
+  E'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1/1 2 3')$q$)
+      AND raises($q$SELECT mesh_load_obj('t_zerovt', 'chrome',
+  E'v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nf 1/0 2 3')$q$)
+      AND raises($q$SELECT mesh_load_obj('t_negvt_oob', 'chrome',
+  E'v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 1\nf -3/-3 -2/-1 -1/-1\nvt 2 2')$q$),
+          'an OBJ face referencing an invalid texture coordinate is refused');
+SELECT ok(NOT EXISTS (SELECT 1 FROM mesh WHERE name = 't_oob'),
+          'a refused OBJ leaves no mesh row');
 
 -- New geometry is invisible to the renderer until the index is rebuilt.
 SELECT ok(count(*) > 0, 'a freshly loaded mesh has no BVH leaf until reindex')
@@ -780,8 +880,7 @@ FROM (VALUES (v3(-2,0,-2)), (v3(-2,0,2)), (v3(2,0,2)), (v3(2,0,-2))) AS p(v),
 SELECT ok(bool_and(near(v3_len(tri_shading_normal(t, bc)
                               - v3_unit(tri_shading_normal_raw(t, bc))), 0.0, 1e-12)),
           'the raw shading normal points where the normalised one does')
-FROM tri t, (VALUES (v3(0.2,0.3,0.5)), (v3(0.7,0.2,0.1))) AS q(bc)
-WHERE t.na IS NOT NULL;
+FROM tri t, (VALUES (v3(0.2,0.3,0.5)), (v3(0.7,0.2,0.1))) AS q(bc);
 
 -- The claim that makes this feature worth having: a move is one row.  If
 -- either of these changed, an animation would be paying to rebuild the
@@ -1273,6 +1372,13 @@ SELECT ok(near(v3_dot(nrm, v3_unit(v3(0,1,0) - v3(4,3,0))), 1.0)
 FROM light WHERE name = 't_sb';
 DELETE FROM light WHERE name = 't_sb';
 
+SELECT ok(raises($$SELECT light_softbox('bad-w', v3(4,3,0), v3(0,1,0), 0.0, 2.0)$$),
+          'a softbox with a non-positive width is refused');
+SELECT ok(raises($$SELECT light_softbox('bad-h', v3(4,3,0), v3(0,1,0), 2.0, -1.0)$$),
+          'a softbox with a non-positive height is refused');
+SELECT ok(raises($$SELECT light_softbox('bad-aim', v3(4,3,0), v3(4,3,0), 2.0, 2.0)$$),
+          'a softbox aimed at its own position is refused');
+
 -- A panel emits into the hemisphere it faces.  Behind it there is nothing to
 -- trace toward, and rejecting that in wants_light saves the shadow ray too.
 SELECT ok(wants_light(v3(0,0,-1), h_front, m_floor(), l_box(), (l_box()).p)
@@ -1316,6 +1422,12 @@ FROM (SELECT ROW(1.0, (m_floor()).mat_id, v3(-6,0,4), v3(0,1,0), false)::hit) AS
 SELECT ok(raises($$INSERT INTO light (name, p, samples) VALUES ('none', v3(1,1,1), 0)$$),
           'a light must take at least one sample');
 
+-- The golden hashes are the Docker/Linux contract: scene construction calls
+-- libm trig functions, and native macOS builds have produced different hashes
+-- for all three image goldens.  Run the suite in the Docker image for the
+-- canonical values; a native build can differ on exact libm-dependent checks
+-- such as these hashes.
+--
 -- The golden hash for the sampled path.  The renderer does not call
 -- light_sample -- it inlines the same arithmetic, because the function form
 -- costs 3.3x on the shadow phase -- so this is what holds the copy to the
@@ -1491,6 +1603,7 @@ SELECT ok(plan_of('SELECT box_hit(t.ox,t.oy,t.oz,t.ivx,t.ivy,t.ivz,
 -- work_mem, and with parallelism forced on.  They can be, because a render
 -- reads temporary tables and PostgreSQL will not parallelise that, so the
 -- order the per-pixel float8 sums accumulate in is fixed.
+--
 SELECT render(48, 32, 1, 3);
 SELECT ok(md5(string_agg(r || ',' || g || ',' || b, ';' ORDER BY y, x))
           = '26217a985f0d81003f5c0e7ffc088278',
@@ -1590,9 +1703,9 @@ SELECT ok(get_byte(p, 16) * 16777216 + get_byte(p, 17) * 65536
           'IHDR describes the image that was actually written')
 FROM (SELECT png_encode(24, 16, png_scanlines('img'))) AS q(p);
 
--- The whole loop, inside the database: pixels to PNG and back.  This is what
--- inflate buys even though nothing renders with it -- until it existed, a PNG
--- was write-only here and there was no way to ask whether one was right.
+-- The whole loop, inside the database: pixels to PNG and back.  GIF assembly
+-- uses the same decoding path; this check asks directly whether the bytes are
+-- right rather than only how long they are.
 SELECT ok(png_unfilter(zlib_inflate(png_idat(p)), 24, 16)
           = (SELECT decode(string_agg(lpad(to_hex(r), 2, '0') || lpad(to_hex(g), 2, '0')
                                    || lpad(to_hex(b), 2, '0'), '' ORDER BY y, x), 'hex')
@@ -1735,8 +1848,8 @@ WHERE (i.r, i.g, i.b) IS DISTINCT FROM (f.r, f.g, f.b);
 SELECT render(48, 32, 1, 3, 1.35, 0.01, false, cam_from(), cam_at(), 20.0);
 CREATE TEMP TABLE cam_narrow AS SELECT * FROM img;
 SELECT render(48, 32, 1, 3, 1.35, 0.01, false, cam_from(), cam_at(), 80.0);
-SELECT ok((SELECT count(*) FROM img WHERE r = g AND g = b AND r > 150)
-        > (SELECT count(*) FROM cam_narrow WHERE r = g AND g = b AND r > 150),
+SELECT ok((SELECT count(*) FROM img WHERE b > r AND b > g)
+        > (SELECT count(*) FROM cam_narrow WHERE b > r AND b > g),
           'a wider field of view puts more sky in the frame');
 
 
@@ -1749,6 +1862,35 @@ SELECT ok(raises($$INSERT INTO frame (name, w, h, cam_from, cam_at)
           'a frame whose camera sits on its own target is refused');
 SELECT ok(raises($$INSERT INTO frame (name, w, h, cam_fov) VALUES ('wide', 8, 8, 200.0)$$),
           'a frame with a field of view past a half turn is refused');
+
+-- The direct render entry points enforce the same input contract as frame
+-- rows rather than producing an empty image or a corrupt PNG.
+SELECT ok(raises($$SELECT render(8, 8, 0)$$),
+          'render refuses zero samples per pixel');
+SELECT ok(raises($$SELECT render(0, 8, 1)$$)
+      AND raises($$SELECT render(8, -1, 1)$$),
+          'render refuses non-positive width and height');
+SELECT ok(raises($$SELECT render(8, 8, 1, -1)$$),
+          'render refuses a negative maximum depth');
+SELECT ok(raises($$SELECT render(8, 8, 1, 1, 1.35, 0.01, false,
+                                 cam_from(), cam_at(), 0.0)$$)
+      AND raises($$SELECT render(8, 8, 1, 1, 1.35, 0.01, false,
+                                 cam_from(), cam_at(), 180.0)$$),
+          'render refuses a field of view outside (0, 180)');
+SELECT ok(raises($$SELECT render(8, 8, 1, 1, 1.35, 0.01, false,
+                                 cam_from(), cam_at(), cam_fov(), -1)$$),
+          'render refuses a negative refinement threshold');
+SELECT ok(raises($$SELECT render(8, 8, 1, 1, 1.35, 0.01, false,
+                                 v3(1,1,1), v3(1,1,1))$$),
+          'render refuses a camera sitting on its target');
+SELECT ok(raises($$SELECT render_png(8, 8, 0)$$)
+      AND raises($$SELECT render_gif(8, 8, 0)$$),
+          'render_png and render_gif reject an invalid sample count');
+SELECT ok((SELECT pg_get_function_arguments(oid) ~ 'maxdepth integer DEFAULT 5,'
+           FROM pg_proc WHERE proname = 'render_png')
+      AND (SELECT pg_get_function_arguments(oid) ~ 'maxdepth integer DEFAULT 5,'
+           FROM pg_proc WHERE proname = 'render_gif'),
+          'render_png and render_gif default to the same maxdepth as render');
 
 -- A frame row is the description and the result together.
 INSERT INTO frame (name, w, h, aa, maxdepth) VALUES ('t_frame', 48, 32, 1, 3);
@@ -1878,3 +2020,230 @@ SELECT ok(count(*) = 2, 'both queued frames came out with their bytes')
 FROM frame WHERE name LIKE 't_q%' AND png IS NOT NULL;
 
 DELETE FROM frame WHERE name LIKE 't_q%';
+
+\echo
+\echo == regression ==
+
+-- The renderer's inline transform must see a translated mesh, not only a
+-- diagonal scale with a zero translation column.  The comparison is exact
+-- because the baked and transformed spheres have identical geometry.
+SELECT scene_default();
+SELECT scene_clear();
+SELECT mesh_add_quad('ground', 'checker-tile', 40.0);
+SELECT mesh_add_sphere('ball', 'checker-tile', 1.00, v3(1.5, 1.25, -0.5), 16);
+SELECT scene_reindex();
+SELECT render(48, 32, 1, 2);
+CREATE TEMP TABLE moved_baked AS SELECT * FROM img;
+
+SELECT scene_clear();
+SELECT mesh_add_quad('ground', 'checker-tile', 40.0);
+SELECT mesh_add_sphere('ball', 'checker-tile', 1.00, v3(0,0,0), 16);
+SELECT scene_reindex();
+SELECT mesh_place('ball', m34_place(1.0, 0.0, v3(1.5, 1.25, -0.5)));
+SELECT render(48, 32, 1, 2);
+SELECT ok(count(*) = 0, 'the renderer draws a translated mesh exactly as a built one')
+FROM img i JOIN moved_baked b USING (x, y)
+WHERE (i.r, i.g, i.b) IS DISTINCT FROM (b.r, b.g, b.b);
+DROP TABLE moved_baked;
+
+-- A positive pitch turns +Y toward +Z.  Exact for a quarter turn.
+SELECT ok(near((r).x, 0.0, 1e-12) AND near((r).y, 0.0, 1e-12)
+      AND near((r).z, 1.0, 1e-12),
+          'a positive pitch turns +Y toward +Z')
+FROM (SELECT v3_rot(v3(0,1,0), 0.0, radians(90.0))) AS q(r);
+
+-- The world box of a rotated mesh must bound all eight transformed corners.
+SELECT scene_default();
+SELECT mesh_place('ball', m34_place(1.0, radians(45.0), v3(0,0,0)));
+SELECT ok(bool_and((w).x >= (mb.lo).x - 1e-9 AND (w).x <= (mb.hi).x + 1e-9
+               AND (w).y >= (mb.lo).y - 1e-9 AND (w).y <= (mb.hi).y + 1e-9
+               AND (w).z >= (mb.lo).z - 1e-9 AND (w).z <= (mb.hi).z + 1e-9),
+          'a rotated mesh box bounds all eight transformed corners')
+FROM bvh_node n JOIN mesh_box mb USING (mesh_id) JOIN mesh m USING (mesh_id),
+     LATERAL (SELECT m34_point(m.xform, cx.x, cy.y, cz.z)
+              FROM (VALUES ((n.lo).x), ((n.hi).x)) AS cx(x),
+                   (VALUES ((n.lo).y), ((n.hi).y)) AS cy(y),
+                   (VALUES ((n.lo).z), ((n.hi).z)) AS cz(z)) AS corner(w)
+WHERE m.name = 'ball';
+SELECT mesh_place('ball', m34_identity());
+
+\echo == regression: optics ==
+
+SELECT ok(fresnel_metal(1.0, v3(0.2,0.5,0.9)) = v3(0.2,0.5,0.9)
+      AND fresnel_metal(0.0, v3(0.2,0.5,0.9)) = v3(1,1,1),
+          'metal reflectance is its tint head-on and a perfect mirror at grazing');
+
+SELECT ok(fresnel_schlick(0.5, 0.0) = 0.03125
+      AND fresnel_schlick(0.0, 0.25) = 1.0,
+          'Schlick is a fifth power of (1 - cos)');
+
+SELECT ok((b).x = exp(-((m_glass()).absorb).x)
+      AND (b).y = exp(-((m_glass()).absorb).y)
+      AND (b).z = exp(-((m_glass()).absorb).z),
+          'absorption uses each channel''s own coefficient')
+FROM (SELECT beer(ROW(1.0, 0, v3(0,0,0), v3(0,1,0), true)::hit, m_glass())) AS q(b);
+
+SELECT ok(chan_mask(1) = v3(1,0,0) AND chan_mask(2) = v3(0,1,0)
+      AND chan_mask(3) = v3(0,0,1) AND chan_mask(0) = v3(1,1,1)
+      AND ior_of(m_glass(), 1) = ((m_glass()).ior).x
+      AND ior_of(m_glass(), 2) = ((m_glass()).ior).y
+      AND ior_of(m_glass(), 3) = ((m_glass()).ior).z,
+          'branch k masks to channel k and reads channel k''s index');
+
+SELECT ok(sky_bg(v3(0,1,0)) = v3(0.20,0.40,0.86)
+      AND sky_bg(v3(0,-1,0)) = v3(0.62,0.76,0.94),
+          'the sky is deep at the zenith and pale at the horizon');
+
+SELECT ok(mat_albedo(m_floor(), v3(0.5, 0.0, 0.5))
+        = mat_albedo(m_floor(), v3(0.5, 7.0, 0.5))
+      AND mat_albedo(m_floor(), v3(0.5, 0.0, 0.5))
+       <> mat_albedo(m_floor(), v3(1.5, 0.0, 0.5))
+      AND mat_albedo(m_floor(), v3(0.5, 0.0, 0.5))
+       <> mat_albedo(m_floor(), v3(0.5, 0.0, 1.5)),
+          'the checker varies with x and z and ignores y');
+
+SELECT ok(near((s).x, (want).x, 1e-15) AND near((s).y, (want).y, 1e-15)
+      AND near((s).z, (want).z, 1e-15),
+          'a diffuse hit is albedo * (lights + fill sky) * (1 - kr)')
+FROM (SELECT v3_unit(v3(0.3,-1,0.2))) AS q(d),
+     (SELECT * FROM material WHERE name = 'checker-tile') AS m,
+     sky sk,
+     LATERAL (SELECT ROW(1.0, m.mat_id, v3(-6,0,4), v3(0,1,0), false)::hit) AS z(h),
+     LATERAL (SELECT v3(0.4, 0.5, 0.6)) AS w(e),
+     LATERAL (SELECT v3(0.7, 0.8, 0.9)) AS t(att),
+     LATERAL (SELECT shade(q.d, z.h, t.att, m, w.e,
+                           sk.horizon, sk.zenith, sk.fill)) AS r(s),
+     LATERAL (SELECT t.att * mat_albedo(m, (z.h).p)
+                   * (w.e + sky_bg((z.h).n, sk.horizon, sk.zenith) * sk.fill)
+                   * (1.0 - least(m.kr_max,
+                            fresnel_schlick(-v3_dot(q.d, (z.h).n), m.f0)))) AS g(want);
+
+SELECT ok(v3_maxc(light_rad(v3(0,-1,0), h, m_metal(), l_key(), v3(1,1,1)))
+       <> v3_maxc(light_rad(v3(0,-1,0), h, u.m_sharp, l_key(), v3(1,1,1))),
+          'the specular lobe narrows when spec_e rises')
+FROM (SELECT ROW(1.0, (m_metal()).mat_id, v3(0,1,0),
+                 v3_unit(v3(0.3,1,0.1)), false)::hit) AS q(h),
+     LATERAL (SELECT ROW((m_metal()).mat_id, 'sharp', (m_metal()).kind,
+                     (m_metal()).albedo, (m_metal()).albedo2, (m_metal()).checker,
+                     (m_metal()).tint, (m_metal()).ior, (m_metal()).absorb, 12.0,
+                     (m_metal()).spec_k, (m_metal()).f0, (m_metal()).kr_max)::material)
+       AS u(m_sharp);
+
+SELECT ok(quantize(1.0, 1.0)
+          = round(255.0 * power((1.0 + 1.0/(tone_white()*tone_white())) / 2.0,
+                                1.0/2.2))::int
+      AND quantize(1.0, 1.0)
+         <> round(255.0 * (1.0 + 1.0/(tone_white()*tone_white())) / 2.0)::int,
+          'quantize applies a 1/2.2 gamma, not a linear ramp');
+
+\echo == regression: sampling and shadows ==
+
+-- Supersampling averages samples rather than accumulating them.
+SELECT render(32, 24, 1, 2);
+CREATE TEMP TABLE audit_aa1 AS SELECT * FROM img;
+SELECT render(32, 24, 2, 2);
+SELECT ok(near(a2r, a1r, 3.0) AND near(a2g, a1g, 3.0) AND near(a2b, a1b, 3.0),
+          'supersampling averages the samples rather than summing them')
+FROM (SELECT avg(r), avg(g), avg(b) FROM audit_aa1) AS x(a1r, a1g, a1b),
+     (SELECT avg(r), avg(g), avg(b) FROM img) AS y(a2r, a2g, a2b);
+DROP TABLE audit_aa1;
+
+-- A mesh standing beyond the light casts no shadow.
+SELECT scene_clear();
+INSERT INTO material (name, kind, albedo, checker, f0, kr_max)
+VALUES ('matte', mat_diffuse(), ROW(0.8,0.8,0.8)::vec3, 0.0, 0.0, 0.0);
+SELECT mesh_add_quad('ground', 'matte', 20.0);
+SELECT scene_reindex();
+SELECT render(32, 24, 1, 1);
+CREATE TEMP TABLE unoccluded AS SELECT * FROM img;
+SELECT mesh_add_quad('over', 'matte', 8.0, v3(6.0, 20.0, -3.0));
+SELECT scene_reindex();
+SELECT render(32, 24, 1, 1);
+SELECT ok(count(*) = 0,
+          'a mesh past the light does not shadow what the light reaches')
+FROM img i JOIN unoccluded o USING (x, y)
+WHERE (i.r, i.g, i.b) IS DISTINCT FROM (o.r, o.g, o.b);
+DROP TABLE unoccluded;
+
+-- The glass shadow is absorbed per channel.  maxdepth 0 keeps every camera
+-- ray outside the glass, so beer() returns white and absorb reaches the image
+-- only through the shadow pass.
+SELECT scene_default();
+UPDATE material SET absorb = ROW(0.28, 0.14, 0.16)::vec3 WHERE name = 'crown-glass';
+SELECT render(40, 28, 1, 0);
+CREATE TEMP TABLE tinted AS SELECT * FROM img;
+UPDATE material SET absorb = ROW(0.28, 0.28, 0.28)::vec3 WHERE name = 'crown-glass';
+SELECT render(40, 28, 1, 0);
+SELECT ok(count(*) > 0, 'a glass shadow is absorbed per channel, not per material')
+FROM img i JOIN tinted t USING (x, y)
+WHERE (i.r, i.g, i.b) IS DISTINCT FROM (t.r, t.g, t.b);
+UPDATE material SET absorb = ROW(0.28, 0.14, 0.16)::vec3 WHERE name = 'crown-glass';
+DROP TABLE tinted;
+SELECT scene_default();
+
+\echo == regression: PNG and camera ==
+
+SELECT ok(be32(1) = '\x00000001'::bytea
+      AND be32(x'0a0b0c0d'::bigint) = '\x0a0b0c0d'::bytea,
+          'a 32-bit PNG field is written most significant byte first');
+
+SELECT ok(get_byte(p,16)*16777216 + get_byte(p,17)*65536
+        + get_byte(p,18)*256 + get_byte(p,19) = 7
+      AND get_byte(p,20)*16777216 + get_byte(p,21)*65536
+        + get_byte(p,22)*256 + get_byte(p,23) = 3
+      AND get_byte(p,24) = 8 AND get_byte(p,25) = 2
+      AND get_byte(p,26) = 0 AND get_byte(p,27) = 0 AND get_byte(p,28) = 0,
+          'IHDR reads back as 7x3, 8-bit, truecolour, no interlace')
+FROM (SELECT png_encode(7, 3, decode(repeat('00' || repeat('102030', 7), 3), 'hex'))) AS q(p);
+
+SELECT ok(crc32(substring(p FROM 13 FOR 17))
+          = get_byte(p,29)::bigint*16777216 + get_byte(p,30)::bigint*65536
+          + get_byte(p,31)::bigint*256 + get_byte(p,32)::bigint,
+          'the IHDR chunk CRC verifies over its type and data')
+FROM (SELECT png_encode(7, 3, decode(repeat('00' || repeat('102030', 7), 3), 'hex'))) AS q(p);
+
+CREATE TEMP TABLE t_pix(x int, y int, r int, g int, b int);
+INSERT INTO t_pix VALUES (0,0,10,20,36), (1,0,50,65,80);
+SELECT ok(png_scanlines('t_pix', 0) = '\x000a1424324150'::bytea,
+          'scanlines carry a filter byte then R,G,B per pixel in x order');
+DROP TABLE t_pix;
+
+SELECT ok(length(z) = 2 + 2*5 + 70000 + 4
+      AND get_byte(z, 2) = 0
+      AND get_byte(z, 2 + 5 + 65535) = 1
+      AND substring(z FROM 8 FOR 65535) || substring(z FROM 65548 FOR 4465) = raw,
+          'a stream past one stored block chains blocks and reproduces the input')
+FROM (SELECT decode(repeat('a5', 70000), 'hex')) AS r(raw),
+     LATERAL (SELECT zlib_stored(r.raw)) AS q(z);
+
+SELECT ok(cam_u(cam_w(v3(0,0,1), v3(0,0,0))) = v3(1,0,0)
+      AND cam_v(cam_w(v3(0,0,1), v3(0,0,0)),
+                cam_u(cam_w(v3(0,0,1), v3(0,0,0)))) = v3(0,1,0),
+          'the camera basis is right-handed with u to the right and v up');
+
+\echo == regression: transport seams ==
+
+SELECT ok(v3_dot((c0).o - (h).p, (h).n) > 0.0
+      AND v3_dot((c1).o - (h).p, (h).n) < 0.0,
+          'the reflected child leaves above the surface and the refracted below')
+FROM (SELECT h_glass()) AS q(h),
+     LATERAL (SELECT child_ray(v3(0,-1,0), q.h, v3(1,1,1), 0, 0, m_glass())) AS a(c0),
+     LATERAL (SELECT child_ray(v3(0,-1,0), q.h, v3(1,1,1), 0, 2, m_glass())) AS b(c1);
+
+SELECT ok(hit_of(1.5, 7, 2,3,4, 5,6,7, true)
+          = ROW(1.5, 7, v3(2,3,4), v3(5,6,7), true)::hit,
+          'hit_of rebuilds a hit record field for field');
+
+SELECT ok(cand_min(ROW(1.0,7)::cand, ROW(1.0,3)::cand) = ROW(1.0,3)::cand
+      AND cand_min(ROW(1.0,3)::cand, ROW(1.0,7)::cand) = ROW(1.0,3)::cand,
+          'an exact distance tie is broken on tri_id, either way round');
+
+SELECT render(32, 24, 1, 0);
+CREATE TEMP TABLE depth0 AS SELECT * FROM img;
+SELECT render(32, 24, 1, 1);
+SELECT ok(count(*) > 0, 'one more bounce changes the frame')
+FROM img i JOIN depth0 d USING (x, y)
+WHERE (i.r, i.g, i.b) IS DISTINCT FROM (d.r, d.g, d.b);
+DROP TABLE depth0;
+
+SELECT scene_default();

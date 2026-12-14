@@ -30,7 +30,7 @@ whose neighbours disagreed with them, which were traced again at four. That is
 ```bash
 docker compose up -d      # PostgreSQL 19
 ./load.sh                 # install the engine and build the default scene
-./test.sh                 # 215 checks on the codecs, the geometry and the optics
+./test.sh                 # 269 checks on the codecs, the geometry and the optics
 ./render.sh 600 400 2 5   # width height samples-per-axis max-depth -> out.png
 ```
 
@@ -418,9 +418,9 @@ assembled from scratch:
   construction, and a bit stream. Every block is costed three ways — stored,
   fixed Huffman, dynamic Huffman — and the cheapest is the one written, so
   incompressible input is never inflated and a flat image collapses.
-* **INFLATE**, so a PNG can be read as well as written. Nothing renders with
-  it; it is what a texture would arrive through, and it is what lets the test
-  suite ask whether a PNG is *right* rather than only how long it is.
+* **INFLATE**, so a PNG can be read as well as written. It decodes the stored
+  PNGs before GIF assembly, lets the test suite ask whether a PNG is *right*
+  rather than only how long it is, and is what a texture would arrive through.
 * **The five PNG filters.** They compress nothing on their own — each is a
   reversible prediction from neighbours already sent — but they turn a smooth
   gradient into a heap of near-zero residuals, which is what gives DEFLATE
@@ -525,7 +525,7 @@ once.
 | `sql/05_trace.sql` | Fresnel, absorption, direct lighting, ray spawning |
 | `sql/06_render.sql` | camera, tone mapping, the bounce loop |
 | `sql/07_frame.sql` | the frame table, the render that stores its result, the queue |
-| `test/tests.sql` | 215 checks |
+| `test/tests.sql` | 269 checks |
 | `examples/` | the OBJ meshes, the scenes that load them, a camera orbit and its GIF, a moving scene |
 | [`research/`](research) | the measurements behind the design |
 
@@ -550,13 +550,23 @@ once.
 
   Worth knowing precisely, because the failure is not just "the wrong pose":
   `render()` is a `VOLATILE` function and each statement in it takes a fresh
-  snapshot under `READ COMMITTED`, so a pose committed by another session
-  part-way through is visible to *later bounces of a render already running*.
-  Measured directly: two reads of `mesh.xform` in one function call returned
-  0 and then 99. A frame can therefore come out internally inconsistent —
-  primary hits against one pose, reflections against another — rather than
-  merely stale. A caller that must do both at once should take its snapshot
-  explicitly with `BEGIN ISOLATION LEVEL REPEATABLE READ`.
+  snapshot under `READ COMMITTED`, so a change committed by another session
+  part-way through is visible to *later statements of a render already
+  running*. That applies to geometry, lights and materials alike: a concurrent
+  `UPDATE light` can cast shadows from the old light while shading with the
+  new one, and a material row changed or renumbered mid-render can change
+  surfaces partway through or turn them black. Measured directly: two reads of
+  `mesh.xform` in one function call returned 0 and then 99, and a concurrent
+  light update changed 17 721 of 30 000 pixels. A frame can therefore come out
+  internally inconsistent — primary hits against one pose, reflections against
+  another — rather than merely stale. `render.sh` and `render_frames.sh` run
+  their sessions under `REPEATABLE READ` so every statement in a render sees
+  one snapshot. The frame queue's `render_next_frame()` holds `FOR UPDATE` and
+  is the intended path; a worker can still hit a rare serialization failure if
+  another session updates the same pending row after its snapshot, after which
+  rerunning resumes the queue. Calling `render_frame(id)` directly under
+  `REPEATABLE READ` can raise a serialization failure if another session
+  updates the same frame row.
 * Area lights are sampled uniformly over the panel's **area**, which is the
   high-variance choice exactly when the panel is large and close — the far
   corners barely contribute and still take a quarter of the samples. Sampling

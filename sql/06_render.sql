@@ -159,6 +159,27 @@ DECLARE
   -- PL/pgSQL will not put a composite in a multiple-item INTO list.
   sk   sky%ROWTYPE;
 BEGIN
+  IF img_w IS NULL OR img_h IS NULL OR img_w <= 0 OR img_h <= 0 THEN
+    RAISE EXCEPTION 'render: width and height must be positive (got % x %)',
+      img_w, img_h;
+  END IF;
+  IF aa IS NULL OR aa <= 0 THEN
+    RAISE EXCEPTION 'render: aa must be at least 1 (got %)', aa;
+  END IF;
+  IF maxdepth IS NULL OR maxdepth < 0 THEN
+    RAISE EXCEPTION 'render: maxdepth must not be negative (got %)', maxdepth;
+  END IF;
+  IF p_refine IS NOT NULL AND p_refine < 0 THEN
+    RAISE EXCEPTION 'render: refine threshold must not be negative (got %)', p_refine;
+  END IF;
+  IF p_fov IS NULL OR NOT (p_fov > 0.0 AND p_fov < 180.0) THEN
+    RAISE EXCEPTION 'render: field of view must be between 0 and 180 degrees (got %)', p_fov;
+  END IF;
+  IF p_from IS NULL OR p_at IS NULL
+     OR ((p_from).x = (p_at).x AND (p_from).y = (p_at).y AND (p_from).z = (p_at).z) THEN
+    RAISE EXCEPTION 'render: camera position and target must differ';
+  END IF;
+
   cw  := cam_w(p_from, p_at);
   cu  := cam_u(cw);
   cv  := cam_v(cw, cu);
@@ -750,7 +771,7 @@ SET default_statistics_target = 10;
 
 -- Convenience wrapper: render and hand back the encoded PNG in one call.
 CREATE FUNCTION render_png(w int DEFAULT 480, h int DEFAULT 320, aa int DEFAULT 2,
-                           maxdepth int DEFAULT 6, exposure float8 DEFAULT 1.35,
+                           maxdepth int DEFAULT 5, exposure float8 DEFAULT 1.35,
                            p_from vec3 DEFAULT cam_from(),
                            p_at vec3 DEFAULT cam_at(),
                            p_fov float8 DEFAULT cam_fov(),
@@ -768,7 +789,7 @@ $$ LANGUAGE sql;
 -- every colour past the 256th, which measures a mean of 1.3 levels a pixel on
 -- this scene; see 02_gif.sql and research/gif.md.
 CREATE FUNCTION render_gif(w int DEFAULT 480, h int DEFAULT 320, aa int DEFAULT 2,
-                           maxdepth int DEFAULT 6, exposure float8 DEFAULT 1.35,
+                           maxdepth int DEFAULT 5, exposure float8 DEFAULT 1.35,
                            p_from vec3 DEFAULT cam_from(),
                            p_at vec3 DEFAULT cam_at(),
                            p_fov float8 DEFAULT cam_fov(),
