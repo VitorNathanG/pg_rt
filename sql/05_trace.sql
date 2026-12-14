@@ -106,6 +106,9 @@ CREATE FUNCTION beer(h hit, m material) RETURNS vec3 AS $$
 -- make_hit: pow_safe names its base three times, so handing it twenty
 -- operators' worth of arithmetic stops it inlining and turns a handful of
 -- flops into a per-call executor run.
+-- The light contribution reaches `lit` before it is multiplied by `sh` for
+-- the same reason.  Left as one chain, the outer v3_mul ran a SQL executor once
+-- per light sample because its first operand was too expensive to inline.
 -- `lp` is the point on the light this shadow ray was actually aimed at, and it
 -- is an argument rather than something read back off `l` for a reason that has
 -- already cost this renderer a bug once: the position is used on both sides of
@@ -128,6 +131,7 @@ DECLARE
   ld   vec3   := lv * (1.0 / dist);
   w    float8 := 1.0 / (l.samples * l.samples)::float8;
   hv   vec3;
+  lit  vec3;
   ndl  float8;
   cs   float8;
 BEGIN
@@ -141,14 +145,16 @@ BEGIN
   END IF;
   IF m.kind = mat_diffuse() THEN
     ndl := greatest(v3_dot((h).n, ld), 0.0);
-    RETURN l.col * (l.pow / (dist * dist) * ndl * w) * sh;
+    lit := l.col * (l.pow / (dist * dist) * ndl * w);
+    RETURN lit * sh;
   END IF;
   -- The half vector goes through a local as well: v3_dot names each of its
   -- arguments three times, and v3_unit expanded in place is far past the
   -- point where that stops inlining.
   hv := v3_unit(ld - d);
   cs := greatest(v3_dot((h).n, hv), 0.0);
-  RETURN l.col * (pow_safe(cs, m.spec_e) * w) * sh;
+  lit := l.col * (pow_safe(cs, m.spec_e) * w);
+  RETURN lit * sh;
 END $$ LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE;
 
 -- A light sampled at its own position, which for a point light is the only

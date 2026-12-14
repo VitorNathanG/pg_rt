@@ -1,0 +1,35 @@
+diff --git a/src/backend/executor/execTuples.c b/src/backend/executor/execTuples.c
+--- a/src/backend/executor/execTuples.c
++++ b/src/backend/executor/execTuples.c
+@@ -1042,6 +1042,31 @@ slot_deform_heap_tuple(TupleTableSlot *slot, HeapTuple tuple, uint32 *offp,
+ 
+ 	tp = (char *) tup + tup->t_hoff;
+ 
++	/*
++	 * Once offsets have been cached through the requested attribute, a tuple
++	 * without nulls or variable-width attributes needs no per-attribute offset
++	 * bookkeeping.  This is common for minimal tuples stored in hash tables.
++	 */
++	if (!hasnulls && !slow && attnum < natts)
++	{
++		Form_pg_attribute lastatt = TupleDescAttr(tupleDesc, natts - 1);
++
++		if (lastatt->attcacheoff >= 0 && lastatt->attlen > 0)
++		{
++			memset(isnull + attnum, 0, (natts - attnum) * sizeof(bool));
++			for (; attnum < natts; attnum++)
++			{
++				Form_pg_attribute thisatt = TupleDescAttr(tupleDesc, attnum);
++
++				Assert(thisatt->attcacheoff >= 0);
++				Assert(thisatt->attlen > 0);
++				values[attnum] = fetchatt(thisatt,
++									   tp + thisatt->attcacheoff);
++			}
++			off = lastatt->attcacheoff + lastatt->attlen;
++		}
++	}
++
+ 	for (; attnum < natts; attnum++)
+ 	{
+ 		Form_pg_attribute thisatt = TupleDescAttr(tupleDesc, attnum);

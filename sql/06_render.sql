@@ -729,7 +729,11 @@ BEGIN
   END LOOP;
 
   DROP TABLE rt_todo, img_acc;
-END $$ LANGUAGE plpgsql;
+END $$ LANGUAGE plpgsql
+-- Target 100 spends most of ANALYZE sorting composite payload columns in these
+-- short-lived scratch tables.  Ten preserves useful join statistics and made
+-- the complete default-scene render 13-14% faster in interleaved measurements.
+SET default_statistics_target = 10;
 
 -- Convenience wrapper: render and hand back the encoded PNG in one call.
 CREATE FUNCTION render_png(w int DEFAULT 480, h int DEFAULT 320, aa int DEFAULT 2,
