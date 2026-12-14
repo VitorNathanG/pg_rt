@@ -1,4 +1,4 @@
-# pg_rt — a raytracer in PostgreSQL 17
+# pg_rt — a raytracer in PostgreSQL 19
 
 A recursive raytracer that runs entirely inside PostgreSQL and returns a PNG or
 a GIF as a `bytea`. It renders arbitrary triangular meshes with selectable
@@ -28,7 +28,7 @@ whose neighbours disagreed with them, which were traced again at four. That is
 ## Running it
 
 ```bash
-docker compose up -d      # PostgreSQL 17
+docker compose up -d      # PostgreSQL 19
 ./load.sh                 # install the engine and build the default scene
 ./test.sh                 # 202 checks on the codecs, the geometry and the optics
 ./render.sh 600 400 2 5   # width height samples-per-axis max-depth -> out.png
