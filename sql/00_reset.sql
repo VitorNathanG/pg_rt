@@ -1,4 +1,3 @@
--- Drop everything and start clean, so the whole engine can be reloaded from
--- source with a single command while it is being developed.
+-- Drop all engine objects and rebuild schema public for a clean load.
 DROP SCHEMA public CASCADE;
 CREATE SCHEMA public;

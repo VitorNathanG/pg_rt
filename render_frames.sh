@@ -1,16 +1,11 @@
 #!/usr/bin/env bash
-# Render every frame that has no PNG yet, several at a time.
+# Render pending frames with several worker sessions.
 #   ./render_frames.sh [sessions]
 #
-# The queue lives in the database -- `frame WHERE png IS NULL` -- and
-# render_next_frame() claims one row from it with FOR UPDATE SKIP LOCKED.  So
-# this script holds no work list and does no scheduling: each session asks for
-# whatever is left and the database decides who gets what.  Sessions can be
-# added or killed mid-run, and a session that dies loses only the frame it was
-# holding, which goes straight back in the queue.
-#
-# The driver has to live out here.  Nothing in core PostgreSQL starts a
-# background job, and dblink and pg_background are extensions.
+# The queue is frame WHERE png IS NULL; render_next_frame() claims rows with
+# FOR UPDATE SKIP LOCKED, so workers need no shared work list and a killed
+# worker returns its uncommitted frame to the queue.  The driver lives outside
+# PostgreSQL because core has no background job scheduler.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -23,9 +18,7 @@ if [ "$N" -lt 1 ]; then
   exit 1
 fi
 
-# Every psql runs under REPEATABLE READ so render_next_frame() sees one scene
-# snapshot for the whole frame, and ON_ERROR_STOP makes SQL failures exit
-# nonzero instead of printing an error as a frame id.
+# One snapshot per frame and explicit failure on SQL errors.
 q() {
   docker exec pg_rt psql -U rt -d rt -tAq -v ON_ERROR_STOP=1 \
     -c "BEGIN ISOLATION LEVEL REPEATABLE READ" "$@" -c "COMMIT"
@@ -44,10 +37,8 @@ if [ "$pending" -eq 0 ]; then
 fi
 echo "rendering $pending frame(s), $N session(s) at a time ..."
 
-# One psql per frame rather than one per session, which costs a connection per
-# frame and buys the property that every frame commits on its own.  A session
-# looping inside a single transaction would hold every row lock and every PNG
-# until the last frame finished, which is the opposite of a resumable queue.
+# One psql per frame so each frame commits independently; a long transaction
+# would hold every claimed row lock until the worker exits.
 worker() {
   local id
   while :; do

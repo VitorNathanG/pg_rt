@@ -1,72 +1,24 @@
--- ---------------------------------------------------------------------------
--- DEFLATE (RFC 1951), in both directions.
---
--- PostgreSQL exposes no zlib binding to SQL, so the codec is written out here:
--- LZ77 match finding, Huffman code construction, the bit stream, and inflate
--- to read all of it back.  Nothing in this file knows what a PNG is -- it is
--- the general format, and the container is built on top of it in 02_png.sql.
---
--- Inflate is here for its own sake as much as for symmetry.  Until it existed
--- nothing could read an image *into* the database: a PNG on disk was opaque,
--- and so a texture had nowhere to come from.  It now decodes stored frames
--- before GIF assembly and lets the tests verify PNG output.
---
--- ## The two measurements the whole file is shaped around
---
--- Both directions are byte-at-a-time loops, which in PL/pgSQL means that where
--- the bytes live decides everything, on both sides of the loop.
---
--- **Writing them.**  `bytea` is the obvious accumulator and it is quadratic:
--- `b := set_byte(b, k, v)` copies the whole value per call, and 100k writes
--- into a 100 kB buffer measured 397 ms.  An `int[]` local is held by PL/pgSQL
--- as an *expanded* datum, so subscripted assignment happens in place -- 200k
--- writes measured 14 ms, and appending one past the end grows geometrically
--- rather than copying (500k appends, 34 ms).  So every buffer here is an int[]
--- of byte values, converted to bytea exactly once at the end.  That conversion
--- is the one place a set-based expression beats a loop, and it is cheap: 1M
--- elements through string_agg/decode measured 136 ms.
---
--- **Reading them.**  The same shape, worse, and from the other direction: a
--- large bytea argument arrives as a pointer and `get_byte` resolves it on
--- every call.  1 MB read from a table measured 110 818 ms against 150 ms for
--- the same bytes built inline -- 741x -- so everything here calls `detoast`
--- first.  See the note on it below; it is the single most expensive thing in
--- this file to have got wrong.
--- ---------------------------------------------------------------------------
+-- DEFLATE (RFC 1951) in both directions, plus zlib framing (RFC 1950).
+-- Buffers are int[] locals converted once by bytes_of(); bytea arguments
+-- read repeatedly are materialised with detoast().
 
--- Big-endian 32-bit field, the width used by every PNG length and CRC and by
--- the zlib Adler trailer.
+-- Big-endian 32-bit field.
 CREATE FUNCTION be32(v bigint) RETURNS bytea
   AS $$ SELECT decode(lpad(to_hex(v & 4294967295), 8, '0'), 'hex') $$
   LANGUAGE sql IMMUTABLE PARALLEL SAFE;
 
--- Little-endian 16-bit field, used by DEFLATE stored-block headers.
+-- Little-endian 16-bit field.
 CREATE FUNCTION le16(v int) RETURNS bytea
   AS $$ SELECT decode(lpad(to_hex((v & 255) * 256 + ((v >> 8) & 255)), 4, '0'), 'hex') $$
   LANGUAGE sql IMMUTABLE PARALLEL SAFE;
 
--- ---------------------------------------------------------------------------
--- Pull a value into memory once, before anything reads it a byte at a time.
---
--- This is not a nicety, it is the difference between linear and quadratic.  A
--- `bytea` big enough to be interesting is stored out of line, and the argument
--- a function receives is a pointer to it rather than the bytes.  `get_byte`
--- resolves that pointer on every single call -- fetching, and reassembling,
--- the entire value -- so a loop over a megabyte fetches a megabyte a million
--- times.  Measured on 1 MB: 110 818 ms against 150 ms for the same bytes when
--- they had never been stored.  **741x**, and it gets worse with size.
---
--- Assigning to a local does not fix it; PL/pgSQL copies the pointer.  It takes
--- an operation that builds a *new* value, which is what substring does.
---
--- The rule this leaves is short: any function here that reads a bytea argument
--- more than a few times calls this first, and every one of them does.
--- ---------------------------------------------------------------------------
+-- Build a new in-memory bytea value so get_byte does not resolve a TOAST
+-- pointer on every call.  A plain local copy still shares the pointer.
 CREATE FUNCTION detoast(b bytea) RETURNS bytea
   AS $$ SELECT substring(b FROM 1) $$
   LANGUAGE sql IMMUTABLE PARALLEL SAFE;
 
--- A byte buffer built as int[] becomes bytea here, and only here.
+-- Convert the first n byte values of an int[] buffer to bytea.
 CREATE FUNCTION bytes_of(a int[], n int) RETURNS bytea AS $$
   SELECT coalesce(
            decode((SELECT string_agg(lpad(to_hex(a[i]), 2, '0'), '')
@@ -74,25 +26,8 @@ CREATE FUNCTION bytes_of(a int[], n int) RETURNS bytea AS $$
            ''::bytea)
 $$ LANGUAGE sql IMMUTABLE PARALLEL SAFE;
 
--- Adler-32 -------------------------------------------------------------------
---
--- Adler-32 is a running sum plus a running sum of that sum, so it closes into
--- a form with no loop at all:
---
---   a = 1 + SUM b[j]
---   b = n + SUM b[j] * (n - j + 1)
---
--- Both sums stay well inside int8 for any image we would render here, so the
--- modulo can be deferred to the very end.
-
--- MATERIALIZED, and it has to be.  This is the only function here that reads
--- its bytes set-based rather than in a loop, so the detoast has to survive as
--- its own evaluation -- and a plain `(SELECT detoast(b)) AS d(raw)` does not.
--- The planner pulls a one-row subquery up into the parent and substitutes the
--- expression at every reference, which turns one detoast into one *per byte*:
--- measured slower than having no detoast at all.  `OFFSET 0` is not enough
--- either; it blocks pull-up but not re-execution.  Only materialising fixes
--- the count.
+-- Closed form: a = 1 + sum(b), b = n + sum(b[j] * (n - j + 1)).
+-- MATERIALIZED keeps the detoast evaluated once rather than per row.
 CREATE FUNCTION adler32(b bytea) RETURNS bigint AS $$
   WITH d AS MATERIALIZED (SELECT detoast(b) AS raw)
   SELECT (((1 + s1) % 65521)::bigint & 65535)
@@ -106,16 +41,7 @@ CREATE FUNCTION adler32(b bytea) RETURNS bigint AS $$
        ) AS a(s1, s2)
 $$ LANGUAGE sql STABLE PARALLEL SAFE;
 
--- ---------------------------------------------------------------------------
--- The RFC 1951 code tables.
---
--- A match is not written as (length, distance) but as a *code* plus a few
--- extra bits, because lengths cluster near 3 and distances spread over 32 kB:
--- code 257 means exactly 3, code 284 means "227 plus these five bits".  These
--- are the tables from section 3.2.5, built once at install time so that both
--- directions read the same numbers rather than two hand-typed copies.
--- ---------------------------------------------------------------------------
-
+-- RFC 1951 length and distance code tables shared by encoder and decoder.
 CREATE TABLE deflate_len (code int PRIMARY KEY, extra int NOT NULL, base int NOT NULL);
 INSERT INTO deflate_len (code, extra, base) VALUES
   (257,0,3),(258,0,4),(259,0,5),(260,0,6),(261,0,7),(262,0,8),(263,0,9),(264,0,10),
@@ -134,11 +60,8 @@ INSERT INTO deflate_dist (code, extra, base) VALUES
   (20,9,1025),(21,9,1537),(22,10,2049),(23,10,3073),(24,11,4097),(25,11,6145),
   (26,12,8193),(27,12,12289),(28,13,16385),(29,13,24577);
 
--- The encoder needs those tables inverted: given a match length, which code?
--- 256 entries covers every legal length, so it is a plain lookup.  Length 258
--- is the exception in the standard and has to be the exception here: it falls
--- inside code 284's range but has its own zero-extra-bit code 285, which is
--- one bit cheaper for the commonest long match there is.
+-- Inverse lookup tables: length or distance to code.  Length 258 has its
+-- own code 285; distances above 255 fold into 128-wide ranges.
 CREATE TABLE deflate_lcode (i int PRIMARY KEY, code int NOT NULL);
 INSERT INTO deflate_lcode (i, code)
 SELECT l - 3,
@@ -146,59 +69,27 @@ SELECT l - 3,
             ELSE (SELECT max(code) FROM deflate_len WHERE base <= l AND code < 285) END
 FROM generate_series(3, 258) AS g(l);
 
--- Distances run to 32768, and a 32768-entry array rebuilt per call would cost
--- more than the lookups save.  zlib's trick is that above 256 the code ranges
--- are all multiples of 128, so the top of the range can be folded: index by
--- the distance itself below 256 and by 256 + (distance >> 7) above.  512
--- entries, and slots 256 and 257 are unreachable by that formula -- they would
--- mean a distance under 256, which took the other branch.
 CREATE TABLE deflate_dcode (i int PRIMARY KEY, code int NOT NULL);
 INSERT INTO deflate_dcode (i, code)
 SELECT i, (SELECT max(code) FROM deflate_dist WHERE base <= d + 1)
 FROM generate_series(0, 511) AS g(i),
      LATERAL (SELECT CASE WHEN i < 256 THEN i ELSE (i - 256) << 7 END) AS q(d);
 
--- ---------------------------------------------------------------------------
--- Huffman codes.
---
--- Three of these are built per compressed block -- literals/lengths,
--- distances, and the little alphabet that describes the other two -- and none
--- has more than 286 symbols, so nothing in here is on a hot path.  It is the
--- one part of the codec that gets to be written for clarity.
--- ---------------------------------------------------------------------------
-
--- Optimal code lengths for a symbol's frequencies, capped at `maxbits`.
---
--- The textbook algorithm wants a priority queue; the standard trick avoids it.
--- Sort the leaves by weight once, and note that merged nodes come out in
--- ascending weight order too, so the two smallest live nodes are always at the
--- head of one queue or the other.  That makes the merge a linear scan over two
--- cursors and the sort a plain ORDER BY.
---
--- DEFLATE caps a code at 15 bits, and a natural Huffman tree exceeds that once
--- the frequencies get Fibonacci-shaped -- reachable in practice, not just in
--- theory, once a block has a few thousand symbols.  The repair here is the
--- crude one: halve every weight and rebuild.  It provably terminates, because
--- once every weight is 1 the tree is balanced and 286 symbols fit in 9 bits.
---
--- It also overshoots, and measuring that is what says the crudeness is
--- affordable: on 20 symbols with Fibonacci weights it turns a 19-deep tree into
--- a 10-deep one -- far under the 15 it had to reach -- for 46353 bits against
--- the unconstrained optimum's 46344.  0.02%.  The cost stays near nothing
--- because the codes that were too long belonged to the symbols that hardly
--- occur, which is the same property that made the tree deep in the first place.
+-- Length-limited Huffman code lengths.  Leaves and merged nodes stay sorted
+-- by weight, so merging scans two cursors instead of using a priority queue.
+-- Exceeding maxbits halves all weights and retries.
 CREATE FUNCTION huff_lengths(freq bigint[], maxbits int DEFAULT 15) RETURNS int[] AS $$
 DECLARE
   n    int := array_length(freq, 1);
   f    bigint[] := freq;
   len  int[];
-  ord  int[];          -- active symbols, ascending by weight
+  ord  int[];
   na   int;
-  w    bigint[];       -- node weights: 1..na leaves, na+1.. internal
+  w    bigint[];
   par  int[];
-  ia   int;            -- cursor into the leaf queue
-  ib   int;            -- cursor into the internal queue
-  m    int;            -- last node created
+  ia   int;
+  ib   int;
+  m    int;
   a    int; b int; k int; d int; maxd int;
 BEGIN
   LOOP
@@ -208,10 +99,6 @@ BEGIN
       FROM generate_series(1, n) AS g(i) WHERE f[i] > 0;
     na := coalesce(array_length(ord, 1), 0);
 
-    -- A tree needs two codes to be a tree.  Zero or one active symbol is a
-    -- real case -- a block with no matches has an empty distance alphabet --
-    -- and the cheapest legal answer is two one-bit codes on the lowest
-    -- symbols, which costs two entries in the block header and nothing else.
     IF na < 2 THEN
       len[1] := 1;
       len[2] := 1;
@@ -226,12 +113,11 @@ BEGIN
     par := array_fill(0, ARRAY[2 * na - 1]);
     FOR k IN 1 .. na LOOP w[k] := f[ord[k]]; END LOOP;
 
-    ia := 1;                  -- leaves ia..na are unmerged
-    ib := na + 1;             -- internals ib..m are unmerged
+    ia := 1;
+    ib := na + 1;
     m  := na;
     WHILE (na - ia + 1) + (m - ib + 1) > 1 LOOP
-      -- Two pulls of "smallest live node", preferring a leaf on a tie: that
-      -- keeps leaves shallow, which is what the length cap cares about.
+
       IF ib > m OR (ia <= na AND w[ia] <= w[ib]) THEN a := ia; ia := ia + 1;
       ELSE a := ib; ib := ib + 1; END IF;
       IF ib > m OR (ia <= na AND w[ia] <= w[ib]) THEN b := ia; ia := ia + 1;
@@ -262,18 +148,11 @@ BEGIN
   RETURN len;
 END $$ LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE;
 
--- Canonical codes for a set of lengths, **already bit-reversed**.
---
--- The reversal is not a detail to be tidied away later.  DEFLATE packs its bit
--- stream least-significant-bit first, but a Huffman code is defined
--- most-significant-bit first, so every code has to go out backwards.  Doing it
--- at emit time would mean a fifteen-iteration loop per symbol written -- tens
--- of millions of them for one frame -- and doing it here means one per symbol
--- *defined*, of which there are at most 286.
+-- Canonical codes, already bit-reversed for the LSB-first DEFLATE stream.
 CREATE FUNCTION huff_emit_codes(len int[]) RETURNS bigint[] AS $$
 DECLARE
   n       int := array_length(len, 1);
-  blcount int[] := array_fill(0, ARRAY[17]);   -- slot l+1 counts length l
+  blcount int[] := array_fill(0, ARRAY[17]);
   nextc   bigint[] := array_fill(0::bigint, ARRAY[16]);
   code    bigint[] := array_fill(0::bigint, ARRAY[n]);
   s int; l int; k int; c bigint; r bigint;
@@ -284,7 +163,7 @@ BEGIN
 
   c := 0;
   FOR l IN 1 .. 15 LOOP
-    c := (c + blcount[l]) << 1;                -- blcount[l] is the count for l-1
+    c := (c + blcount[l]) << 1;
     nextc[l] := c;
   END LOOP;
 
@@ -302,17 +181,7 @@ BEGIN
   RETURN code;
 END $$ LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE;
 
--- The decoder's view of the same tree, in the form RFC 1951 section 3.2.2
--- describes: how many codes exist at each length, and the symbols in canonical
--- order.  Walking those two arrays decodes a symbol in one pass over its bits
--- with no tree to store.
---
--- The tempting thought here -- a canonical Huffman table *is* a table, so
--- decoding a symbol ought to be a join on (length, code) -- turns out to be
--- right about the *construction* and wrong about the *use*.  Both arrays fall
--- straight out of an ORDER BY, which is why this function is four lines; but a
--- join per symbol decoded would be an SPI round trip per symbol, and there are
--- millions of them.
+-- Decoder tables: code count per length and symbols in canonical order.
 CREATE FUNCTION huff_decode_table(len int[], OUT cnt int[], OUT sym int[]) AS $$
 BEGIN
   SELECT array_agg(coalesce(c, 0)::int ORDER BY l) INTO cnt
@@ -325,31 +194,17 @@ BEGIN
     FROM generate_series(1, array_length(len, 1)) AS q(i) WHERE len[i] > 0;
 END $$ LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE;
 
--- ---------------------------------------------------------------------------
--- The dynamic-block header.
---
--- A dynamic block ships its own code lengths, and DEFLATE compresses even
--- those: the length list is run-length coded (16 = "repeat that again 3-6
--- times", 17 and 18 = runs of zero) and the result is itself Huffman coded
--- with a third alphabet of 19 symbols, whose lengths go out as bare 3-bit
--- fields in a fixed, frequency-ordered permutation.
---
--- Returned as a bit list rather than bytes because the caller is mid-stream
--- and not on a byte boundary -- and because its *length* is the whole reason
--- to compute it early.  A dynamic block is only worth emitting if the header
--- costs less than the tighter codes save, so sum(bw) is the number the block
--- chooser needs before it commits to anything.
--- ---------------------------------------------------------------------------
+-- Build the dynamic-block header as (value, bit width) pairs so the block
+-- chooser can price the header before committing to it.
 CREATE FUNCTION deflate_dyn_header(litlen int[], distlen int[],
                                    OUT bv bigint[], OUT bw int[]) AS $$
 DECLARE
-  -- Section 3.2.7's permutation: the lengths most likely to be zero come last,
-  -- so HCLEN can drop them off the end.
+
   perm  int[] := ARRAY[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
   hlit  int; hdist int; hclen int;
   lens  int[];
   total int;
-  rsym  int[] := '{}';       -- the run-length coded length list
+  rsym  int[] := '{}';
   rext  bigint[] := '{}';
   rbits int[] := '{}';
   nr    int := 0;
@@ -425,28 +280,15 @@ BEGIN
   bw := bw[1:nb];
 END $$ LANGUAGE plpgsql STABLE PARALLEL SAFE;
 
--- ---------------------------------------------------------------------------
--- deflate: a complete DEFLATE stream.
---
--- `level` sets how hard the match finder looks and nothing else; every level
--- produces a stream any decoder reads.  0 skips matching entirely and emits
--- stored blocks, which is what `zlib_stored` was.
---
--- The block type is chosen by measuring rather than by rule.  All three
--- candidates -- stored, fixed Huffman, dynamic Huffman -- are costed in bits
--- before a single one is written, and the cheapest wins.  The cost has to be
--- the whole cost, extra bits included; see the note at the comparison for what
--- it cost to leave them out.
---
--- One block covers the whole input.  Splitting it would let the trees adapt to
--- a picture whose top and bottom differ, which is a refinement rather than a
--- correctness matter, and it costs the match finder its window across the cut.
--- ---------------------------------------------------------------------------
+-- Compress one input as stored, fixed or dynamic blocks, whichever is smallest
+-- in bits.  Fixed and dynamic output is one block; stored output splits at
+-- 65535 bytes.  level selects hash-chain depth and early-exit match length;
+-- level 0 emits stored blocks only.  Bit packing is written out inline at each
+-- use to avoid a PL/pgSQL call per symbol.
 CREATE FUNCTION deflate(raw bytea, level int DEFAULT 6) RETURNS bytea AS $$
 DECLARE
   n      int := length(raw);
-  -- How far down a hash chain to walk, and the match length at which to stop
-  -- looking.  This is the whole of `level`.
+
   maxchain int := (ARRAY[0,4,8,16,32,64,128,256,512,1024])[least(greatest(level,0),9) + 1];
   nicelen  int := (ARRAY[0,8,16,32,64,96,128,192,258,258])[least(greatest(level,0),9) + 1];
 
@@ -475,13 +317,12 @@ DECLARE
 BEGIN
   raw := detoast(raw);
   IF n = 0 THEN
-    -- A final fixed-Huffman block whose only symbol is end-of-block: three
-    -- bits of block header and the seven-bit code 0000000, padded to two
-    -- bytes.  A stored block would say the same thing in five.
+
+    -- Empty input: one final fixed block containing only end-of-block.
     RETURN '\x0300'::bytea;
   END IF;
 
-  ------------------------------------------------------------------ stored --
+  -- Stored blocks, split at the 65535-byte limit.
   IF level <= 0 THEN
     out := array_fill(0, ARRAY[n + 5 * (n / 65535 + 1)]);
     pos := 0;
@@ -509,18 +350,6 @@ BEGIN
   SELECT array_agg(base ORDER BY code), array_agg(extra ORDER BY code)
     INTO dbase, dext FROM deflate_dist;
 
-  ------------------------------------------------------------------- LZ77 --
-  --
-  -- The classic hash chain: `head` is the most recent position whose next
-  -- three bytes hashed to h, and `prev` links back through the older ones, so
-  -- following the chain visits candidate matches newest-first -- which is also
-  -- cheapest-first, because a nearer match takes a shorter distance code.
-  --
-  -- The chain walk is the hot loop of the whole encoder, and the thing that
-  -- makes it affordable is the one-byte pre-check: a candidate can only beat
-  -- the incumbent if it matches at the position where the incumbent *ends*, so
-  -- comparing that single byte first rejects nearly every candidate for the
-  -- price of two array reads instead of a comparison loop.
   head := array_fill(0, ARRAY[65536]);
   prev := array_fill(0, ARRAY[n]);
   tsym := array_fill(0, ARRAY[n]);
@@ -540,10 +369,9 @@ BEGIN
     IF p + 2 <= n THEN
       j := head[h + 1];
       chain := 0;
-      -- `p + bestl <= n` is the pre-check's own bound as much as a guard: it
-      -- looks at the byte one past where the incumbent match ends, so once the
-      -- incumbent runs to the last byte of the input there is nothing left to
-      -- beat it with and nothing left to read.
+
+      -- Hash-chain search newest-first.  The one-byte pre-check tests the position
+      -- where the incumbent match ends and rejects most candidates cheaply.
       WHILE j > 0 AND p - j <= 32768 AND chain < maxchain AND p + bestl <= n LOOP
         IF get_byte(raw, j + bestl - 1) = get_byte(raw, p + bestl - 1) THEN
           l := 0;
@@ -560,12 +388,7 @@ BEGIN
         j := prev[j];
         chain := chain + 1;
       END LOOP;
-      -- `bestl >= 3` is redundant as the code stands -- bestl starts at 2 and
-      -- only moves on `l > bestl` -- and it is written anyway because what
-      -- happens if it ever stops being redundant is not a worse ratio.  `mlen`
-      -- is how far the loop advances as well as the match length, so a
-      -- two-byte match would emit one literal and step over two bytes, and the
-      -- image would come back one byte short with nothing raising anything.
+
       IF bestd > 0 AND bestl >= 3 THEN mlen := bestl; END IF;
     END IF;
 
@@ -573,7 +396,7 @@ BEGIN
     IF mlen >= 3 THEN
       tsym[nt] := bestl;
       tdst[nt] := bestd;
-      c := lcodeof[bestl - 2];                 -- table is 0-based on len-3
+      c := lcodeof[bestl - 2];
       lfreq[c + 1] := lfreq[c + 1] + 1;
       q := bestd - 1;
       c := dcodeof[CASE WHEN q < 256 THEN q ELSE 256 + (q >> 7) END + 1];
@@ -585,8 +408,8 @@ BEGIN
       lfreq[s + 1] := lfreq[s + 1] + 1;
     END IF;
 
-    -- Every position the match covered still has to enter the chain, or the
-    -- bytes inside a long match become invisible to everything after it.
+    -- Every covered position enters the chain, including positions inside a
+    -- long match.
     FOR k IN 1 .. mlen LOOP
       q := p + k - 1;
       IF q + 2 <= n THEN
@@ -598,9 +421,8 @@ BEGIN
     p := p + mlen;
   END LOOP;
 
-  lfreq[257] := 1;                             -- the end-of-block symbol, 256
+  lfreq[257] := 1;
 
-  ------------------------------------------------------- choose the block --
   litlen  := huff_lengths(lfreq, 15);
   distlen := huff_lengths(dfreq, 15);
   SELECT hdr.bv, hdr.bw INTO hv, hw FROM deflate_dyn_header(litlen, distlen) AS hdr;
@@ -619,13 +441,6 @@ BEGIN
     fixcost := fixcost + dfreq[k] * fixdist[k];
   END LOOP;
 
-  -- The extra bits that follow a length or distance code are the same count
-  -- whatever tree is used, so they cancel between fixed and dynamic -- but not
-  -- against stored, which has no codes at all.  Leaving them out cost 68 bytes
-  -- on 70 kB of random input: the handful of accidental three-byte matches
-  -- made the estimate fall by the 13 extra bits it was not counting while the
-  -- real output rose, and a block that should have been stored came out
-  -- Huffman coded and larger.
   FOR k IN 1 .. 29 LOOP
     extracost := extracost + lfreq[k + 257] * lext[k];
   END LOOP;
@@ -635,8 +450,8 @@ BEGIN
   dyncost := dyncost + extracost;
   fixcost := fixcost + extracost;
 
-  -- A stored block cannot be beaten on incompressible input, and saying so in
-  -- bits is the only way to know which case we are in.
+  -- Cost all three block types in bits.  Extra bits must be included because
+  -- they cancel between fixed and dynamic but not against stored.
   storedcost := 8::bigint * (n + 5 * (n / 65535 + 1));
   IF storedcost < least(dyncost, fixcost) + 3 THEN
     RETURN deflate(raw, 0);
@@ -650,16 +465,10 @@ BEGIN
   litcode  := huff_emit_codes(litlen);
   distcode := huff_emit_codes(distlen);
 
-  ------------------------------------------------------------------- emit --
-  --
-  -- The bit packer is written out inline at every use rather than called,
-  -- which is the one place readability is traded away on purpose.  It runs
-  -- once per symbol and once per extra-bit field -- tens of millions of times
-  -- for a single frame -- and a PL/pgSQL call, at ~120 ns measured, would cost
-  -- more than everything else in this loop put together.
   out := array_fill(0, ARRAY[greatest(1024, n / 2)]);
 
-  bitbuf := CASE WHEN usedyn THEN 5 ELSE 3 END;   -- BFINAL=1, BTYPE=10 or 01
+  -- Emit the chosen block: 3 header bits plus the dynamic header when used.
+  bitbuf := CASE WHEN usedyn THEN 5 ELSE 3 END;
   bitcnt := 3;
 
   IF usedyn THEN
@@ -713,7 +522,7 @@ BEGIN
     END IF;
   END LOOP;
 
-  bitbuf := bitbuf | (litcode[257] << bitcnt);   -- end of block
+  bitbuf := bitbuf | (litcode[257] << bitcnt);
   bitcnt := bitcnt + litlen[257];
   WHILE bitcnt > 0 LOOP
     outn := outn + 1; out[outn] := (bitbuf & 255)::int;
@@ -723,25 +532,14 @@ BEGIN
   RETURN bytes_of(out, outn);
 END $$ LANGUAGE plpgsql STABLE PARALLEL SAFE;
 
--- ---------------------------------------------------------------------------
--- inflate: the same stream, read back.
---
--- Decoding is table-driven where encoding needs a search, so this is the
--- easier direction -- but it is also the strictly sequential one, and not by
--- accident.  A back-reference points into the output *being produced*, so
--- position i can depend on position i-1, and no amount of restructuring makes
--- that a set operation.  It is a loop, and it is meant to be: this runs once
--- per image loaded, not once per ray.
---
--- The symbol decoder is written out three times rather than factored into a
--- function for the reason given at the emitter: it runs per symbol, and a
--- PL/pgSQL call per symbol would dominate the cost of the thing it is helping.
--- ---------------------------------------------------------------------------
+-- Decode a raw DEFLATE stream.  Sequential because back-references point
+-- into the output being produced.  The symbol decoder is inlined at each
+-- use because a PL/pgSQL call per symbol would dominate runtime.
 CREATE FUNCTION inflate(comp bytea) RETURNS bytea AS $$
 DECLARE
   n    int := length(comp);
-  bp   int := 0;              -- next unread byte
-  bbuf bigint := 0;           -- bits pulled but not consumed, LSB first
+  bp   int := 0;
+  bbuf bigint := 0;
   bcnt int := 0;
 
   out  int[] := '{}';
@@ -773,9 +571,10 @@ BEGIN
     bfinal := (bbuf & 1)::int; bbuf := bbuf >> 1; bcnt := bcnt - 1;
     btype  := (bbuf & 3)::int; bbuf := bbuf >> 2; bcnt := bcnt - 2;
 
+    -- Stored blocks start on a byte boundary; discard leftover padding bits and
+    -- verify LEN against its one's complement.
     IF btype = 0 THEN
-      -- A stored block restarts on a byte boundary, so whatever is left in the
-      -- bit buffer is padding and goes on the floor.
+
       bp   := bp - (bcnt >> 3);
       bbuf := 0; bcnt := 0;
       len  := get_byte(comp, bp) + get_byte(comp, bp + 1) * 256;
@@ -917,9 +716,6 @@ BEGIN
 
           IF dist > op THEN RAISE EXCEPTION 'distance % before start of output', dist; END IF;
 
-          -- Copying one byte at a time is required, not lazy: an overlapping
-          -- copy is how DEFLATE spells a run, and dist = 1 with len = 200
-          -- means "repeat that byte 200 times".
           src := op - dist + 1;
           FOR k IN 1 .. len LOOP
             op := op + 1; out[op] := out[src]; src := src + 1;
@@ -934,22 +730,18 @@ BEGIN
   RETURN bytes_of(out, op);
 END $$ LANGUAGE plpgsql STABLE PARALLEL SAFE;
 
--- zlib framing (RFC 1950) -----------------------------------------------------
---
--- Two header bytes and an Adler-32 trailer around a DEFLATE stream.  CMF 0x78
--- is "deflate, 32K window"; the FLG byte carries an advisory compression level
--- and a check value chosen so the pair is a multiple of 31.
-
+-- zlib wrapper: header 0x78 0x01, DEFLATE payload, Adler-32 trailer.
 CREATE FUNCTION zlib_deflate(raw bytea, level int DEFAULT 6) RETURNS bytea
   AS $$ SELECT '\x7801'::bytea || deflate(raw, level) || be32(adler32(raw)) $$
   LANGUAGE sql STABLE PARALLEL SAFE;
 
--- Uncompressed, as a named thing rather than a magic argument: a stored block
--- is a legal DEFLATE block, so this is still a stream any decoder reads.
+-- Valid zlib stream made of stored blocks.
 CREATE FUNCTION zlib_stored(raw bytea) RETURNS bytea
   AS $$ SELECT zlib_deflate(raw, 0) $$
   LANGUAGE sql STABLE PARALLEL SAFE;
 
+-- Validate the zlib header, inflate the payload and verify the Adler-32
+-- trailer.  Preset dictionaries are rejected.
 CREATE FUNCTION zlib_inflate(z bytea) RETURNS bytea AS $$
 DECLARE raw bytea;
 BEGIN
@@ -969,14 +761,7 @@ BEGIN
 
   raw := inflate(substring(z FROM 3 FOR length(z) - 6));
 
-  -- The trailer is the only end-to-end check there is, and it is worth taking:
-  -- a Huffman stream decodes into *something* for almost any corruption.
-  --
-  -- Every parenthesis below is load-bearing.  `<<` and `|` are not built-in
-  -- operators with C's precedence -- PostgreSQL puts every operator it does
-  -- not know at one level and associates left -- so the unbracketed spelling
-  -- of this expression means (((a << 24) | b) << 16) | ... and quietly
-  -- returns a different number.
+  -- Parentheses are required: PostgreSQL does not give << and | C precedence.
   IF adler32(raw) <> ((get_byte(z, length(z) - 4)::bigint << 24)
                     | (get_byte(z, length(z) - 3)::bigint << 16)
                     | (get_byte(z, length(z) - 2)::bigint << 8)
